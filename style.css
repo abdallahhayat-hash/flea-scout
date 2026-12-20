@@ -23,7 +23,7 @@ button{font:inherit;cursor:pointer}
 #scanner{background:#000;overflow:hidden}
 #video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 #layer{position:absolute;inset:0;pointer-events:none;transition:opacity .25s}
-#layer.stale{opacity:.35}
+#layer.stale{opacity:0}
 .tagx{position:absolute;transform:translate(-50%,-100%);pointer-events:auto;white-space:nowrap;background:#0b1118d9;color:#fff;border:1px solid #ffffff60;font-size:12px;font-weight:800;padding:2px 7px;border-radius:999px;transition:left .12s linear,top .12s linear}
 .ring{position:absolute;border:1.5px solid #ffffff70;border-radius:10px;transition:all .12s linear}
 .ring.pick{border:2.5px solid var(--yel);box-shadow:0 0 0 3px #ffd23d33,0 0 22px #ffd23d99}

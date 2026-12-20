@@ -129,7 +129,7 @@ function shift(ref, cur, R = 12) {
     for (let y = m; y < GH - m; y += 3) for (let x = m; x < GW - m; x += 3) { s += Math.abs(ref[y * GW + x] - cur[(y + dy) * GW + x + dx]); n++; }
     s /= n; if (s < best) { best = s; bx = dx; by = dy; }
   }
-  return { dx: -bx, dy: -by, err: best, edge: Math.abs(bx) >= R || Math.abs(by) >= R };
+  return { dx: bx, dy: by, err: best, edge: Math.abs(bx) >= R || Math.abs(by) >= R };
 }
 function frameJpeg(maxEdge = 1024, crop) {
   const vw = video.videoWidth, vh = video.videoHeight;
@@ -213,6 +213,7 @@ function tableTick(g, steady) {
     if (!lost) { tbl.off = s; placeTags(); }
     tbl.stale = lost || Math.hypot(s.dx, s.dy) > 9;
     $("layer").classList.toggle("stale", tbl.stale);
+    if (tbl.stale && !tbl.inflight) msg("Hold steady to rescan");
   }
   const every = store.get("every", 5) * 1000;
   const due = !tbl.ref || tbl.stale || (Date.now() - tbl.last > every && Math.hypot(tbl.off.dx, tbl.off.dy) > 3);
@@ -226,9 +227,9 @@ async function scanTable(g) {
   try {
     const { data } = await gem([{ img }, { text:
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
-Find every individual sellable item you can make out (up to 60). For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000, a short name guess, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null), and a 0-100 flip score (value vs typical flea-market price, brand/era cues, desirability).
+Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null), and a 0-100 flip score (value vs typical flea-market price, brand/era cues, desirability).
 Set pick:true on the 1-3 items most worth picking up and inspecting, with a one-line reason. Be realistic: most items are worth little.
-JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"name":"","low":0,"high":0,"ask":null,"score":0,"pick":false,"why":""}]}` }], { kind: "fast" });
+JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"ask":null,"score":0,"pick":false,"why":""}]}` }], { kind: "smart" });
     const items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
     if (mode !== "table") return;
     Object.assign(tbl, { items, ref, vw, vh, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
@@ -244,7 +245,9 @@ function buildTags() {
   const L = $("layer"); L.textContent = "";
   for (const it of tbl.items.slice().sort((a, b) => a.pick - b.pick)) {
     it.ringEl = el("div", { cls: "ring" + (it.pick ? " pick" : "") });
-    const label = it.pick ? "CHECK THIS ONE" : it.ask != null ? "$" + num(it.ask) + " ask" : money(num(it.low));
+    const nm = String(it.short || it.name || "").slice(0, 22);
+    const price = it.ask != null ? "$" + num(it.ask) + " ask" : range(num(it.low), num(it.high));
+    const label = (it.pick ? "CHECK THIS ONE · " : nm ? nm + " · " : "") + price;
     it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") });
     it.tagEl.onclick = () => { pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high) }; setMode("item"); };
     L.append(it.ringEl, it.tagEl);

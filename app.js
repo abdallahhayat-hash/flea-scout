@@ -52,7 +52,9 @@ async function candidates(kind) {
   let order = kind === "best" ? [...pro, ...full, ...lite] : kind === "fast" ? [...lite, ...full] : [...full, ...lite];
   if (!order.length) order = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
   const L = store.get("lat", {});
-  if (kind !== "best") order = order.map((m, i) => [m, i]).sort((a, b) => ((L[a[0]] || 0) > 15e3) - ((L[b[0]] || 0) > 15e3) || a[1] - b[1]).map((x) => x[0]);
+  // proven fast (answered within 15 s before) → untested → slow
+  const tier = (m) => L[m] == null ? 1 : L[m] <= 15e3 ? 0 : 2;
+  if (kind !== "best") order = order.map((m, i) => [m, i]).sort((a, b) => tier(a[0]) - tier(b[0]) || a[1] - b[1]).map((x) => x[0]);
   const cool = store.get("cool", {}), now = Date.now();
   const ok = order.filter((m) => !(cool[m] > now));
   return ok.length ? ok : [order.sort((a, b) => (cool[a] || 0) - (cool[b] || 0))[0]];   // all resting → the one that frees up first
@@ -122,10 +124,13 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
     const limit = /-pro/.test(cands[0]) || think ? 120e3 : search ? 60e3 : 40e3;
     const calls = [call(cands[0])];
     diag.model = cands[0]; diag.status = "waiting"; diag.t0 = Date.now();
+    // Escalate: every `hedge` ms with no answer (or as soon as all asked models fail), also ask the next model — up to 4 at once.
+    const start = Date.now();
     let win = await raceOk(calls, hedge && cands[1] ? hedge : limit);
-    if (!win && hedge && cands[1] && calls[0].res === undefined) {
-      calls.push(call(cands[1])); diag.model = cands[0] + " + " + cands[1];
-      win = await raceOk(calls, limit - hedge);
+    for (let k = 1; !win && hedge && k < Math.min(4, cands.length) && Date.now() - start < limit; k++) {
+      calls.push(call(cands[k])); diag.model = calls.map((c) => c.m.replace("gemini-", "")).join(" + ");
+      const left = limit - (Date.now() - start);
+      win = await raceOk(calls, k + 1 < Math.min(4, cands.length) ? Math.min(hedge, left) : left);
     }
     for (const c of calls) if (c !== win && c.res === undefined) { c.ctl.abort(); lat.set(c.m, 30e3); }   // too slow: remember it
     if (!win) {
@@ -220,46 +225,57 @@ async function openSettings() {
 $("setForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const k = $("apiKey").value.trim();
-  if (k !== key()) { store.set("models2", null); store.set("cool", {}); store.set("lat", {}); }
+  if (k !== key() && k !== store.get("latKeyTail", "")) { store.set("models2", null); store.set("cool", {}); store.set("lat", {}); }
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   keyNote();
 });
 $("openSet").onclick = openSettings;
-// Settings → "Test my key": asks Google which models this key can actually use right now.
+// Settings → "Test my key": sends a small test picture to every model at once and times the answers.
+// The timings also teach the app which models to use first.
+function testPicture() {
+  const c = document.createElement("canvas"); c.width = 480; c.height = 360; const x = c.getContext("2d");
+  x.fillStyle = "#cfc8bb"; x.fillRect(0, 0, 480, 360);
+  x.fillStyle = "#222"; x.beginPath(); x.ellipse(150, 190, 55, 95, -0.3, 0, 7); x.fill();
+  x.fillStyle = "#b53"; x.fillRect(290, 120, 110, 150); x.fillStyle = "#fff"; x.font = "bold 28px sans-serif"; x.fillText("BOOK", 305, 205);
+  return c.toDataURL("image/jpeg", 0.8);
+}
 $("testKey").onclick = async () => {
   const k = $("apiKey").value.trim(), out = $("testOut"); out.hidden = false;
   if (!k) { out.textContent = "Paste your key first."; return; }
-  const prevKey = key(); store.set("key", k); store.set("models2", null); store.set("cool", {});
+  const prevKey = key(); store.set("key", k); store.set("models2", null); store.set("cool", {}); store.set("lat", {}); store.set("latKeyTail", k);
   out.textContent = "Checking…";
   try {
     const list = await listModels();
     if (!list.length) { out.textContent = "Key works, but Google lists no Gemini Flash models for it."; return; }
-    const lines = [];
-    for (const m of (await candidates("smart")).slice(0, 4)) {
-      out.textContent = lines.concat("Testing " + m + "…").join("\n");
-      const body = { contents: [{ role: "user", parts: [{ text: 'Reply with {"ok":true}' }] }], generationConfig: { responseMimeType: "application/json" } };
-      const tc = thinkCfg(m, true); if (tc) body.generationConfig.thinkingConfig = tc;
-      const t0 = Date.now(), ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 20e3);
-      let r = null; try { r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body), signal: ctl.signal }); } catch {}
+    const models = list.filter((m) => !/-pro/.test(m)).sort((a, b) => ver(b) - ver(a)).slice(0, 8);
+    const img = testPicture(), rows = {};
+    const show = () => { out.textContent = models.map((m) => (rows[m] || "… " + m + "  testing")).join("\n"); };
+    show();
+    await Promise.all(models.map(async (m) => {
+      const t0 = Date.now(), ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 30e3);
+      const send = () => {
+        const body = { contents: [{ role: "user", parts: [{ inline_data: { mime_type: "image/jpeg", data: img.split(",")[1] } }, { text: 'List the objects in this picture. JSON: {"items":[""]}' }] }], generationConfig: { responseMimeType: "application/json" } };
+        const tc = thinkCfg(m, true); if (tc) body.generationConfig.thinkingConfig = tc;
+        return fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body), signal: ctl.signal });
+      };
+      let r = null, t = "";
+      try {
+        r = await send(); t = r.ok ? "" : await r.text();
+        if (!r.ok && r.status === 400 && /think/i.test(t)) { thinkFallback(m); r = await send(); t = r.ok ? "" : await r.text(); }
+      } catch { r = null; }
       clearTimeout(to);
       const sec = ((Date.now() - t0) / 1000).toFixed(1) + "s";
-      if (!r) { lat.set(m, 30e3); lines.push("✕ " + m + "  no answer in 20 s (skipped from now on)"); continue; }
-      let t = r.ok ? "" : await r.text();
-      if (!r.ok && r.status === 400 && /think/i.test(t) && tc) {         // model wants another thinking setting: retry once
-        thinkFallback(m); const tc2 = thinkCfg(m, true);
-        if (tc2) body.generationConfig.thinkingConfig = tc2; else delete body.generationConfig.thinkingConfig;
-        r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body) }).catch(() => null);
-        if (!r) { lines.push("✕ " + m + "  no connection"); continue; }
-        t = r.ok ? "" : await r.text();
-      }
-      if (r.ok) lat.set(m, Date.now() - t0); else restModel(m, r.status, t);
-      lines.push((r.ok ? "✓ " : "✕ ") + m + (r.ok ? "  works · " + sec : "  " + r.status + " " + googleMsg(t).split(/\n|\. For more/)[0].slice(0, 90)));
-    }
-    const good = lines.filter((l) => l.startsWith("✓")).length;
-    out.textContent = lines.join("\n") + "\n" + (good ? "Scanning will use the ✓ models." : "No model answered. If it says quota, the free limit is used up until tomorrow.");
+      if (!r) { lat.set(m, 30e3); rows[m] = "✕ " + m + "  no answer in 30 s (skipped)"; }
+      else if (r.ok) { lat.set(m, Date.now() - t0); rows[m] = "✓ " + m + "  " + sec; }
+      else { restModel(m, r.status, t); rows[m] = "✕ " + m + "  " + r.status + " " + googleMsg(t).split(/\n|\. For more/)[0].slice(0, 80); }
+      show();
+    }));
+    const good = models.filter((m) => rows[m].startsWith("✓")).sort((a, b) => lat.get()[a] - lat.get()[b]);
+    out.textContent += "\n" + (good.length ? "Working: " + good.length + " model" + (good.length > 1 ? "s" : "") + ". Scans will use these and skip the ✕ ones." : "No model answered. If it says quota, the free limit is used up until tomorrow.");
   } catch (e) { out.textContent = e.message; }
-  finally { if (!prevKey) store.set("key", ""); else store.set("key", prevKey); }
+  finally { store.set("key", prevKey || ""); }
 };
+
 function keyNote() { $("keyNote").textContent = key() ? "" : "First add your free Gemini key in Settings."; }
 keyNote();
 

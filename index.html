@@ -18,7 +18,7 @@
 <section id="start" class="screen">
  <div class="startIn">
   <h1>Flea Scout</h1>
-  <p>Point your camera at a table. Items get price tags live and the best finds light up. Pick one up and it inspects it side by side.</p>
+  <p>Point your camera at a table. Items get price tags live and the best finds light up. Tap one to inspect it: price, condition, and whether it's real or fake.</p>
   <button class="btn big" id="openCam">Start scanning</button>
   <label class="btn ghost">Scan a photo instead<input type="file" id="galIn2" accept="image/*"></label>
   <button class="link" id="openSet">Settings</button>
@@ -42,19 +42,35 @@
     <em class="verdict" id="verdict">…</em>
    </div>
   </div>
+  <div class="card" id="authCard" hidden>
+   <div class="t"><h2 id="aName">Hold the item up</h2><span id="aSub">Real or fake check</span></div>
+   <div class="prog"><i id="aProg"></i></div>
+   <div class="chks" id="aChecks"></div>
+  </div>
  </div>
  <div class="reticle" id="reticle" hidden><i></i><i></i><i></i><i></i></div>
  <div class="scanTag" id="scanTag" hidden></div>
  <div class="finds" id="finds"></div>
+ <div class="tagSheet" id="tagSheet" hidden>
+  <img id="tsImg" alt="">
+  <div class="tsTxt"><b id="tsName"></b><span id="tsVal"></span><small id="tsWhy"></small></div>
+  <button class="icon tsX" id="tsClose" aria-label="Close">✕</button>
+  <div class="tsBtns"><button class="btn gold two" id="tsAuth">Inspect<small>real or fake?</small></button><button class="btn ghost two" id="tsItem">Details<small>price &amp; condition</small></button></div>
+ </div>
  <div class="hudBottom">
+  <div class="authBar" id="authBar" hidden>
+   <button class="btn ghost sm" id="authShot">Capture this view</button>
+   <button class="btn gold sm" id="verdictBtn" disabled>Get verdict</button>
+  </div>
   <div class="msg" id="msg">Hold the table in view</div>
   <div class="ctrls">
    <button class="icon" id="closeCam" aria-label="Close">✕</button>
    <div class="seg" role="tablist">
     <button id="mTable" class="on" role="tab" aria-selected="true">Table</button>
     <button id="mItem" role="tab" aria-selected="false">Item</button>
+    <button id="mAuth" role="tab" aria-selected="false">Real?</button>
    </div>
-   <label class="icon file" aria-label="Scan a photo from your library"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg><input type="file" id="galIn" accept="image/*"></label>
+   <label class="icon file" id="galLbl" aria-label="Scan a photo from your library"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg><input type="file" id="galIn" accept="image/*"></label>
    <button class="icon" id="moreBtn" aria-label="Item details" hidden>⋯</button>
    <button class="icon" id="torch" aria-label="Torch" hidden>⚡</button>
   </div>
@@ -66,6 +82,7 @@
  <header><button class="icon dark" id="backBtn" aria-label="Back to camera">←</button><b>Details</b><span></span></header>
  <div class="body">
   <p id="dDesc"></p>
+  <button class="btn gold" id="dAuth">Inspect · real or fake?</button>
   <div class="box"><h3>Your deal</h3>
    <div class="calc">
     <label>Asking ($)<input type="number" id="ask" inputmode="decimal" min="0" step="0.5"></label>
@@ -82,6 +99,34 @@
  </div>
 </section>
 
+<section id="verdictScr" class="screen sheet" hidden>
+ <header><button class="icon dark" id="vBack" aria-label="Back to camera">←</button><b>Real or fake?</b><span></span></header>
+ <div class="body">
+  <div class="vBadge" id="vBadge"><b id="vLab"></b><span id="vConf"></span><small id="vName"></small></div>
+  <p class="vHead" id="vHead"></p>
+  <div class="box"><h3>What it's worth</h3>
+   <div class="vals"><div><span>IF REAL</span><b id="vReal">—</b></div><div><span>IF FAKE</span><b id="vFake">—</b></div></div>
+   <p class="vAdvice" id="vAdvice"></p>
+   <div class="links" id="vLinks"></div>
+  </div>
+  <div class="box"><h3>Evidence</h3><ul class="ev" id="vEv"></ul></div>
+  <div class="box" id="vFlagBox"><h3>Red flags</h3><ul class="flags" id="vFlags"></ul></div>
+  <div class="box" id="vMissBox"><h3>To be sure</h3><ul id="vMiss"></ul></div>
+  <div class="box"><h3>Views it judged</h3><div class="thumbs" id="vThumbs"></div></div>
+  <div class="row wrap"><button class="btn" id="vMore">Scan more angles</button><button class="btn ghost sm" id="vDone">Back to table</button></div>
+  <p class="small">This is an AI's judgment from phone camera views, not professional authentication. Good replicas can fool photos. For expensive buys, confirm with a serial check or an expert before you pay real-item money.</p>
+ </div>
+</section>
+
+<dialog id="qDlg">
+ <form method="dialog" id="qForm">
+  <h2>Quick questions</h2>
+  <p class="small">Things the camera can't tell. Pick up the item and answer.</p>
+  <div id="qList"></div>
+  <div class="row"><button class="btn gold" value="go">See verdict</button><button class="link" value="skip">Skip</button></div>
+ </form>
+</dialog>
+
 <dialog id="settings">
  <form method="dialog" id="setForm">
   <h2>Settings</h2>
@@ -90,7 +135,7 @@
   </label>
   <p class="small">Free at aistudio.google.com → Get API key. No card needed. Stored only on this phone and sent only to Google. On the free tier Google may use what you send to improve its products.</p>
   <label>Model
-   <select id="model"><option value="">Auto (newest Flash)</option></select>
+   <select id="model"><option value="">Auto (Flash · Pro for verdicts)</option></select>
   </label>
   <label>Table rescan every
    <select id="every"><option value="3">3 s</option><option value="5" selected>5 s</option><option value="8">8 s</option></select>

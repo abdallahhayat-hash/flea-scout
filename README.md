@@ -10,6 +10,14 @@ A free phone web app for flea markets.
   which sides to show (e.g. case back, dial & logo, clasp) and updates originality and condition scores.
   Resale comes from Gemini with Google Search, and you get BUY / HAGGLE / PASS for the asking price.
 
+- **Real or fake? (Stage 2):** tap any price tag → **Inspect**. Gemini writes an expert checklist for that
+  exact item (e.g. dial print, case back, crown logo, clasp stamp, seconds-hand sweep). Turn the item in front of
+  the camera: each new sharp angle is captured and matched to the checklist (✓ / ✕ / ?). Tap a checkpoint to aim
+  at it; motion checkpoints record a short burst. After a few yes/no questions (weight, feel), the strongest
+  available model (Gemini Pro, else Flash with full reasoning) gives **Likely real / Likely fake / Can't tell yet**
+  with confidence, evidence, red flags, and value if real vs. if fake. It's an AI judgment from photos, not
+  professional authentication.
+
 ## Cost: $0
 - Hosting: any static HTTPS host, e.g. GitHub Pages (camera access requires HTTPS).
 - AI: a free Gemini API key from https://aistudio.google.com (no card). The free tier has per-minute and

@@ -11,7 +11,8 @@ const money = (n) => n == null || isNaN(n) ? "—" : "$" + Math.round(n).toLocal
 const range = (a, b) => a == null ? "—" : (b == null || Math.round(a) === Math.round(b) ? money(a) : money(a) + "–" + Math.round(b).toLocaleString("en-US"));
 const https = (u) => typeof u === "string" && /^https:\/\//i.test(u) ? u : null;
 const ebay = (q, sold) => "https://www.ebay.com/sch/i.html?_nkw=" + encodeURIComponent(q) + (sold ? "&LH_Sold=1&LH_Complete=1" : "");
-const show = (id) => { for (const s of ["start", "scanner", "details"]) $(s).hidden = s !== id; };
+const show = (id) => { for (const s of ["start", "scanner", "details", "verdictScr"]) $(s).hidden = s !== id; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("fs2." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("fs2." + k, JSON.stringify(v)); } catch {} },
@@ -22,7 +23,7 @@ const API = "https://generativelanguage.googleapis.com/v1beta";
 const key = () => store.get("key", "");
 
 async function listModels() {
-  const cached = store.get("models", null);
+  const cached = store.get("models2", null);
   if (cached && Date.now() - cached.t < 864e5 && cached.list.length) return cached.list;
   const r = await fetch(`${API}/models?pageSize=200`, { headers: { "x-goog-api-key": key() } });
   if (!r.ok) throw apiErr(r.status, await r.text());
@@ -30,12 +31,13 @@ async function listModels() {
   const list = (j.models || [])
     .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
     .map((m) => m.name.replace(/^models\//, ""))
-    .filter((n) => /^gemini-[\d.]+-flash/.test(n) && !/image|tts|audio|live|embed|exp|thinking|robotics|computer/.test(n));
-  store.set("models", { t: Date.now(), list });
+    .filter((n) => /^gemini-[\d.]+-(flash|pro)/.test(n) && !/image|tts|audio|live|embed|exp|thinking|robotics|computer/.test(n));
+  store.set("models2", { t: Date.now(), list });
   return list;
 }
 const ver = (n) => parseFloat((n.match(/gemini-([\d.]+)/) || [])[1] || 0);
-// kind "fast" → newest Flash-Lite (own quota, quicker) for the table loop; "smart" → newest Flash
+// kind "fast" → newest Flash-Lite (own quota, quicker); "smart" → newest Flash;
+// "best" → newest Pro (only for the real/fake verdict; falls back to Flash when the free tier refuses it)
 async function model(kind) {
   const forced = store.get("model", "");
   if (forced) return forced;
@@ -43,7 +45,9 @@ async function model(kind) {
   try { list = await listModels(); } catch (e) { if (e.code === "key") throw e; }
   const rank = (a, b) => ver(b) - ver(a) || (/preview/.test(a) - /preview/.test(b)) || a.length - b.length;
   const lite = list.filter((n) => /lite/.test(n)).sort(rank);
-  const full = list.filter((n) => !/lite/.test(n)).sort(rank);
+  const full = list.filter((n) => !/lite|-pro/.test(n)).sort(rank);
+  const pro = list.filter((n) => /-pro/.test(n)).sort(rank);
+  if (kind === "best" && pro.length && Date.now() - store.get("noPro", 0) > 6 * 36e5) return pro[0];
   if (kind === "fast" && lite.length) return lite[0];
   return full[0] || lite[0] || "gemini-2.5-flash";
 }
@@ -53,7 +57,7 @@ function apiErr(status, body) {
   return e;
 }
 // parts: [{img:dataUrl}|{text}]. Returns {data, sources}
-async function gem(parts, { kind = "smart", search = false } = {}) {
+async function gem(parts, { kind = "smart", search = false, think = false } = {}) {
   if (!key()) { const e = new Error("Add your free Gemini key in Settings."); e.code = "key"; throw e; }
   const m = await model(kind);
   const body = {
@@ -61,15 +65,17 @@ async function gem(parts, { kind = "smart", search = false } = {}) {
     generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
   };
   // Thinking makes Flash much slower; keep it minimal for quick answers at the stall.
-  const noThink = store.get("think." + m, true);
+  const noThink = !think && store.get("think." + m, true);
   if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
   if (search) body.tools = [{ google_search: {} }];
   const r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body) });
   if (!r.ok) {
     const t = await r.text();
-    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); return gem(parts, { kind, search }); }
-    if (search && r.status === 400) return gem(parts, { kind });          // search tool not available → answer without it
-    if (r.status === 404) { store.set("models", null); }
+    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); return gem(parts, { kind, search, think }); }
+    // Pro not available on this key's free tier (or over its small quota) → use Flash with full thinking instead
+    if (kind === "best" && /-pro/.test(m) && !store.get("model", "")) { store.set("noPro", Date.now()); return gem(parts, { kind: "smart", search, think: true }); }
+    if (search && r.status === 400) return gem(parts, { kind, think });  // search tool not available → answer without it
+    if (r.status === 404) { store.set("models2", null); }
     throw apiErr(r.status, t);
   }
   const j = await r.json();
@@ -100,7 +106,7 @@ async function openSettings() {
 $("setForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const k = $("apiKey").value.trim();
-  if (k !== key()) store.set("models", null);
+  if (k !== key()) { store.set("models2", null); store.set("noPro", 0); }
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   keyNote();
 });
@@ -173,22 +179,28 @@ $("torch").onclick = async () => { const t = stream?.getVideoTracks()[0]; if (t)
 document.addEventListener("visibilitychange", () => { if (document.hidden && timer) { closeCamera(); show("start"); } });
 
 let mode = "table";
-function setMode(m) {
+// keep = return to an inspection in progress instead of starting a new one
+function setMode(m, keep) {
   mode = m;
-  $("mTable").classList.toggle("on", m === "table"); $("mItem").classList.toggle("on", m === "item");
-  $("mTable").setAttribute("aria-selected", m === "table"); $("mItem").setAttribute("aria-selected", m === "item");
-  $("modeLbl").textContent = m === "table" ? "· Market scan" : "· Item inspect";
+  for (const [id, k] of [["mTable", "table"], ["mItem", "item"], ["mAuth", "auth"]]) { $(id).classList.toggle("on", m === k); $(id).setAttribute("aria-selected", m === k); }
+  $("modeLbl").textContent = { table: "· Market scan", item: "· Item inspect", auth: "· Real or fake?" }[m];
   $("layer").hidden = m !== "table";
   $("still").hidden = m !== "table" || !tbl.still;
-  $("reticle").hidden = $("itemCard").hidden = m !== "item";
+  $("reticle").hidden = m === "table";
+  $("itemCard").hidden = m !== "item";
+  $("authCard").hidden = $("authBar").hidden = m !== "auth";
+  $("galLbl").hidden = m !== "table";
+  $("tagSheet").hidden = true;
   $("moreBtn").hidden = m !== "item" || !item?.info;
-  $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true;
+  $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true; clearInterval(tickIv);
   if (m === "table") { $("countLbl").textContent = tbl.items.length ? tbl.items.length + " items" : ""; msg(tbl.items.length ? "Tap a tag to inspect it" : "Hold the table in view"); }
+  else if (m === "auth") { if (keep && auth) renderAuth(); else startAuth(pendingHint); }
   else startItem(pendingHint);
   pendingHint = null;
 }
 $("mTable").onclick = () => { if (tbl.still) { clearStill(); startStream(); } setMode("table"); };
-$("mItem").onclick = () => setMode("item");
+$("mItem").onclick = () => { if (mode !== "item") setMode("item"); };
+$("mAuth").onclick = () => { if (mode === "auth") return; pendingHint = mode === "item" ? hintFromItem() : null; setMode("auth"); };
 function msg(t, err) { $("msg").textContent = t; $("msg").style.color = err ? "var(--red)" : ""; }
 function busy(on) { document.querySelector(".dot").classList.toggle("busy", on); }
 
@@ -210,6 +222,7 @@ function tick() {
   const steady = sh > 5 && motion <= Math.max(6, med * 0.85) && sh >= 0.85 * Math.max(...sHist);
   still = steady ? still + 1 : 0;
   if (mode === "table") tableTick(g, steady);
+  else if (mode === "auth") authTick(g, steady, sh);
   else itemTick(g, steady, sh);
 }
 
@@ -266,12 +279,7 @@ function buildTags() {
     const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
     const label = it.pick ? "CHECK THIS · " + price : price + (it.ask != null ? " (ask $" + num(it.ask) + ")" : "");
     it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") + ", about " + price, title: it.name || "" });
-    it.tagEl.onclick = async () => {
-      const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
-      pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high), crop };
-      if (tbl.still) { $("still").hidden = true; startStream(); }
-      setMode("item");
-    };
+    it.tagEl.onclick = () => openTagSheet(it, price);
     L.append(it.ringEl, it.tagEl);
   }
 }
@@ -288,6 +296,27 @@ function placeTags() {
   }
 }
 addEventListener("resize", placeTags);
+
+/* ---- tap a tag → sheet: Inspect (real or fake) or Price & condition ---- */
+let sheetHint = null;
+async function openTagSheet(it, price) {
+  const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
+  sheetHint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop };
+  $("tsImg").hidden = !crop; if (crop) $("tsImg").src = crop;
+  $("tsName").textContent = it.name || it.short || "Item";
+  $("tsVal").textContent = "Worth ~" + price + (num(it.ask) != null ? " · asking " + money(num(it.ask)) : "");
+  $("tsWhy").textContent = it.why || "";
+  $("tagSheet").classList.toggle("pick", !!it.pick);
+  $("tagSheet").hidden = false;
+}
+function leaveTable(m) {
+  pendingHint = sheetHint; $("tagSheet").hidden = true;
+  if (tbl.still) { $("still").hidden = true; startStream(); }
+  setMode(m);
+}
+$("tsAuth").onclick = () => leaveTable("auth");
+$("tsItem").onclick = () => leaveTable("item");
+$("tsClose").onclick = () => { $("tagSheet").hidden = true; };
 
 /* ---- uploaded photo: same tags on a still picture ---- */
 function stillToScreen(x, y) {
@@ -490,6 +519,11 @@ for (const i of ["ask", "ship", "fee"]) $(i).addEventListener("input", calc);
 /* ================= details sheet ================= */
 $("moreBtn").onclick = $("itemCard").onclick = () => { if (!item?.info) return; fillDetails(); show("details"); };
 $("backBtn").onclick = () => { show("scanner"); calc(); };
+$("dAuth").onclick = () => { pendingHint = hintFromItem(); show("scanner"); setMode("auth"); };
+function hintFromItem() {
+  if (!item?.info) return item?.hint || null;
+  return { name: item.info.name, ask: num($("ask").value), low: num(item.price?.low_usd), high: num(item.price?.high_usd), crop: item.frames[0]?.img || item.hint?.crop };
+}
 function fillDetails() {
   $("dDesc").textContent = item.info.description || "";
   const F = $("dFinds"); F.textContent = "";
@@ -506,3 +540,279 @@ function fillDetails() {
   item.sources.slice(0, 8).forEach((s) => { const u = https(s.uri); if (u) S.append(el("a", { cls: "li", href: u, target: "_blank", rel: "noopener" }, [el("span", { text: s.title || u })])); });
   calc();
 }
+
+/* ================= STAGE 2: REAL OR FAKE ================= */
+// 1) Gemini writes an expert checklist for THIS item (dial print, serial, stitching…).
+// 2) You turn the item in front of the camera; every new, sharp angle is captured and
+//    matched to the checklist (chips turn ✓ / ✕ / ?). Tap a chip to aim at it;
+//    "motion" checkpoints (e.g. a seconds hand sweep) record a short burst.
+// 3) A couple of yes/no questions for what a camera can't sense (weight, feel).
+// 4) The strongest model judges all views together: Likely real / Likely fake / Can't tell.
+let auth = null;
+const MAXF = 16;
+const ST = { genuine: ["✓", "ok"], suspicious: ["✕", "bad"], unclear: ["?", "warn"] };
+const authCrop = () => { const vw = video.videoWidth, vh = video.videoHeight; return [vw * 0.05, vh * 0.12, vw * 0.9, vh * 0.76]; };
+const grab = (edge = 1280) => frameJpeg(edge, authCrop());
+const cut = (t, n) => (t = String(t || "")).length > n ? t.slice(0, n - 1) + "…" : t;
+
+function startAuth(hint) {
+  auth = { id: Date.now(), hint: hint || {}, name: hint?.name || "", plan: null, cps: [], seen: {}, frames: [], keys: [], pending: [],
+    questions: [], answers: {}, asked: false, focus: null, next: "", planning: false, classifying: false, judging: false, burst: false,
+    burstQ: null, motion: [], lastCap: 0, verdict: null };
+  renderAuth();
+  if (hint?.crop) makePlan(hint.crop, false);
+  else msg("Hold the item close: it gets identified first");
+}
+
+function authTick(g, steady, sh) {
+  $("reticle").classList.toggle("steady", steady);
+  const a = auth;
+  if (!a || a.burst || a.judging || Date.now() < coolUntil || !$("verdictScr").hidden) return;
+  if (sh <= 5) { msg("Too blurry or dark. Move closer or use the torch"); return; }
+  if (!a.plan) {
+    if (!a.planning && steady && Date.now() > a.lastCap + 900) { a.lastCap = Date.now(); a.keys.push(g); makePlan(grab(), true); }
+    return;
+  }
+  if (a.frames.length >= MAXF) return;
+  if (!steady || Date.now() - a.lastCap < 700) return;
+  // a new angle = different enough from every view we already have (lower bar when aiming at a checkpoint)
+  const need = a.focus ? 8 : 12;
+  if (!a.keys.every((k) => mad(g, k) > need)) return;
+  capture(g);
+}
+
+function capture(g, manual) {
+  const a = auth; if (!a?.plan || a.frames.length >= MAXF) return;
+  if (g) a.keys.push(g);
+  a.lastCap = Date.now();
+  const f = { img: grab(), aim: a.focus, shows: [], t: Date.now() };
+  a.frames.push(f); a.pending.push(f);
+  navigator.vibrate?.(20);
+  const r = $("reticle"); r.classList.add("snap"); setTimeout(() => r.classList.remove("snap"), 220);
+  renderAuth();
+  if (a.pending.length >= 2 || manual || a.focus) classify();
+  else setTimeout(() => { if (auth === a && a.pending.length) classify(); }, 2500);
+}
+$("authShot").onclick = () => { if (video.videoWidth) capture(grayFull(), true); };
+
+async function makePlan(img, live) {
+  const a = auth; a.planning = true; busy(true); renderAuth();
+  ticking("Building checklist"); msg("Working out what to check…");
+  const h = a.hint;
+  try {
+    const { data } = await gem([{ img }, { text:
+`You are a professional authenticator (watches, bags, jewelry, sneakers, clothing, electronics, collectibles, coins, art) at a flea market.${h.name ? " The buyer thinks this may be: " + h.name + "." : ""}
+Identify the item as precisely as you can (brand, model/line, era). Then write the checklist an expert uses to tell a GENUINE one from a replica, fake, reproduction or frankenstein (mixed or aftermarket parts) for THIS specific item: 4-8 checkpoints the buyer can show a phone camera by turning the item, most decisive first.
+For each checkpoint: id (short snake_case), label (2-4 words), look (concretely what a genuine one shows: fonts, spacing, alignment, engraving depth, serial/reference location, materials, finishing, stitching, hallmarks), how ("photo", or "motion" only for something judged while moving, e.g. a watch seconds hand: smooth sweep vs one tick per second), key (true for the 2-3 most decisive).
+Also: the most common fakes of this item and their tell-tale signs; 0-3 yes/no questions about what a camera cannot capture (weight, feel, sound, smell, magnet), worded so that "yes" is what a genuine one gives; realistic eBay resale in USD if genuine and if replica.
+JSON: {"name":"","origin":"brand · country · era","checkpoints":[{"id":"","label":"","look":"","how":"photo","key":false}],"common_fakes":[""],"questions":[{"id":"","q":""}],"value_if_genuine":0,"value_if_replica":0}` }], { kind: "smart" });
+    if (auth !== a) return;
+    if (!data?.name || !data.checkpoints?.length) throw Object.assign(new Error("Couldn't tell what this is. Hold it closer, in good light."), { code: "api" });
+    clearInterval(tickIv); $("scanTag").hidden = true;
+    a.plan = data; a.name = data.name;
+    const ids = new Set();
+    a.cps = data.checkpoints.slice(0, 8).map((c, i) => {
+      let id = String(c.id || "c" + i).replace(/\W+/g, "_"); if (ids.has(id)) id += "_" + i; ids.add(id);
+      return { id, label: c.label || "Detail", look: c.look || "", how: c.how === "motion" ? "motion" : "photo", key: !!c.key };
+    });
+    a.questions = (data.questions || []).filter((q) => q?.q).slice(0, 3).map((q, i) => ({ id: "q" + i, q: q.q }));
+    navigator.vibrate?.([20, 40, 20]);
+    if (live) { const f = { img, shows: [], t: Date.now() }; a.frames.push(f); a.pending.push(f); classify(); }
+    renderAuth();
+  } catch (e) { if (auth === a) { if (live) a.keys.pop(); a.lastCap = Date.now() + 2500; handleErr(e); } }
+  finally { a.planning = false; busy(false); renderAuth(); }
+}
+
+function aimAt(c) {
+  const a = auth; if (!a?.plan || a.judging) return;
+  if (c.how === "motion") { recordBurst(c); return; }
+  a.focus = a.focus === c.id ? null : c.id;
+  renderAuth();
+}
+
+async function recordBurst(c) {
+  const a = auth; if (a.burst || !video.videoWidth) return;
+  a.burst = true; a.focus = c.id; renderAuth();
+  msg("Hold the " + c.label.toLowerCase() + " still in the frame…");
+  ticking("Recording " + c.label.toLowerCase());
+  const frames = [], t0 = Date.now();
+  for (let i = 0; i < 6; i++) { if (auth !== a) return; frames.push({ img: grab(800), t: Date.now() - t0 }); await sleep(450); }
+  clearInterval(tickIv); $("scanTag").hidden = true;
+  a.burst = false; a.lastCap = Date.now();
+  a.motion.push({ id: c.id, frames });
+  classify({ cp: c, frames });
+}
+
+async function classify(burst) {
+  const a = auth; if (!a?.plan) return;
+  if (a.classifying || Date.now() < coolUntil) {
+    if (burst) a.burstQ = burst;
+    if (!a.classifying) setTimeout(() => { if (auth === a) classify(); }, coolUntil - Date.now() + 200);
+    return;
+  }
+  if (!burst && a.burstQ) { burst = a.burstQ; a.burstQ = null; }
+  const batch = burst ? burst.frames : a.pending.splice(0, 3);
+  if (!batch.length) return;
+  a.classifying = true; busy(true); $("scanTag").hidden = false; $("scanTag").textContent = burst ? "Checking motion…" : "Checking " + batch.length + (batch.length > 1 ? " views…" : " view…");
+  const open = a.cps.filter((c) => !a.seen[c.id] || a.seen[c.id].status === "unclear").map((c) => c.label).join(", ");
+  const aims = batch.map((f, i) => f.aim ? ` Photo ${i} was aimed at "${a.cps.find((c) => c.id === f.aim)?.label}".` : "").join("");
+  try {
+    const { data } = await gem([...batch.map((f) => ({ img: f.img })), { text:
+`You are an authentication expert checking whether this is genuine or a replica: ${a.name} (${a.plan.origin || ""}).
+Checkpoints (id: label: what a genuine one shows):
+${a.cps.map((c) => `${c.id}: ${c.label}: ${c.look}`).join("\n")}
+${burst ? `These ${batch.length} photos are a burst of the "${burst.cp.label}" checkpoint taken at ${batch.map((f) => f.t + " ms").join(", ")}. Judge the motion/behaviour across frames (e.g. how far a seconds hand moves between frames).` : `These are ${batch.length} new photos, numbered from 0, of the buyer turning the item.${aims}`}
+For each photo list the checkpoint ids it shows clearly enough to judge. Then for every checkpoint visible in ANY photo give status "genuine" (matches the real thing), "suspicious" (sign of fake, replica, aftermarket part, redial) or "unclear" (visible but too blurry, small or angled) with a 3-8 word note. Judge only what you can actually see.
+Then one short instruction for what to show next, from: ${open || "nothing left; say so"}.
+JSON: {"views":[{"index":0,"shows":[""]}],"checks":[{"id":"","status":"genuine|suspicious|unclear","note":""}],"next":""}` }], { kind: "fast" });
+    if (auth !== a || !data) return;
+    const valid = new Set(a.cps.map((c) => c.id));
+    if (burst) { const f = batch[batch.length - 1]; f.shows = [burst.cp.id]; }
+    else for (const [i, v] of (data.views || []).entries()) { const f = batch[num(v.index) ?? i]; if (f) f.shows = (v.shows || []).map(String).filter((id) => valid.has(id)); }
+    for (const c of data.checks || []) {
+      const id = String(c.id || ""); if (!valid.has(id) || !ST[c.status]) continue;
+      const old = a.seen[id];
+      if (c.status === "unclear" && old && old.status !== "unclear") continue;   // don't let a worse view erase a good one
+      a.seen[id] = { status: c.status, note: c.note || "" };
+    }
+    a.next = data.next || "";
+    if (a.focus && a.seen[a.focus] && a.seen[a.focus].status !== "unclear") a.focus = null;
+    renderAuth();
+  } catch (e) { if (auth === a && !burst) a.pending.unshift(...batch); if (auth === a) handleErr(e); }
+  finally {
+    a.classifying = false; busy(false);
+    if (!a.burst && !a.judging && !a.planning) $("scanTag").hidden = true;
+    if (auth === a && (a.pending.length || a.burstQ)) setTimeout(() => { if (auth === a) classify(); }, Math.max(300, coolUntil - Date.now() + 200));
+  }
+}
+
+function renderAuth() {
+  const a = auth; if (mode !== "auth" || !a) return;
+  $("aName").textContent = a.name || (a.planning ? "Identifying…" : "Hold the item up");
+  $("aSub").textContent = a.verdict ? verdictLabel(a.verdict)[0] + " · " + Math.round(num(a.verdict.confidence) ?? 0) + "%" : a.plan?.origin || "Real or fake check";
+  $("aSub").className = a.verdict ? "vtag " + verdictLabel(a.verdict)[1] : "";
+  const C = $("aChecks"); C.textContent = "";
+  for (const c of a.cps) {
+    const s = a.seen[c.id], [ic, cls] = s ? ST[s.status] : ["○", ""];
+    const b = el("button", { cls: "chk " + cls + (a.focus === c.id ? " aim" : "") + (c.key ? " key" : ""),
+      "aria-label": c.label + ": " + (s ? s.status + (s.note ? ", " + s.note : "") : "not checked yet") + (c.how === "motion" ? ". Tap to record motion" : ". Tap to aim at it") },
+      [el("b", { text: ic }), c.label + (c.how === "motion" ? " ▶" : "")]);
+    b.onclick = () => aimAt(c);
+    C.append(b);
+  }
+  const done = a.cps.filter((c) => a.seen[c.id] && a.seen[c.id].status !== "unclear").length;
+  $("aProg").style.width = (a.cps.length ? done / a.cps.length * 100 : 0) + "%";
+  $("countLbl").textContent = a.cps.length ? done + "/" + a.cps.length + " checked" : "";
+  const vb = $("verdictBtn");
+  vb.disabled = !a.plan || a.frames.length < 3 || a.judging || a.burst;
+  vb.textContent = a.judging ? "Judging…" : a.frames.length < 3 ? "Get verdict (" + a.frames.length + "/3 views)" : a.verdict ? "Verdict again" : "Get verdict";
+  $("authShot").disabled = !a.plan || a.burst || a.frames.length >= MAXF;
+  if (a.planning || a.burst || a.judging || !a.plan) return;
+  const focus = a.cps.find((c) => c.id === a.focus);
+  const nx = a.cps.find((c) => !a.seen[c.id]);
+  const bad = a.cps.find((c) => a.seen[c.id]?.status === "suspicious");
+  msg(focus ? "Show the " + focus.label.toLowerCase() + ": " + cut(focus.look, 80)
+    : a.frames.length >= MAXF ? "That's plenty of views. Tap Get verdict"
+    : bad && !a.verdict && done === a.cps.length ? "Suspicious: " + bad.label.toLowerCase() + ". Tap Get verdict"
+    : a.next && nx ? cut(a.next, 90)
+    : nx ? "Turn it slowly: show the " + nx.label.toLowerCase()
+    : "All checkpoints seen. Tap Get verdict");
+}
+
+/* ---- questions, then verdict ---- */
+$("verdictBtn").onclick = () => {
+  const a = auth; if (!a?.plan || a.judging) return;
+  if (a.questions.length && !a.asked) openQs(); else judge();
+};
+function openQs() {
+  const L = $("qList"); L.textContent = "";
+  for (const q of auth.questions) {
+    const fs = el("fieldset", { cls: "q" }, [el("legend", { text: q.q })]);
+    for (const [v, t] of [["yes", "Yes"], ["no", "No"], ["unsure", "Not sure"]]) {
+      const inp = el("input", { type: "radio", name: q.id, value: v }); if (auth.answers[q.id] === v) inp.checked = true;
+      fs.append(el("label", {}, [inp, el("span", { text: t })]));
+    }
+    L.append(fs);
+  }
+  $("qDlg").showModal();
+}
+$("qForm").addEventListener("submit", (e) => {
+  const a = auth; if (!a) return;
+  if (e.submitter?.value === "go") for (const q of a.questions) { const c = $("qForm").querySelector(`input[name="${q.id}"]:checked`); if (c) a.answers[q.id] = c.value; }
+  a.asked = true; setTimeout(judge, 0);
+});
+
+function pickFrames(a, n) {
+  const pick = new Set();
+  for (const c of a.cps) { const f = [...a.frames].reverse().find((x) => x.shows.includes(c.id)); if (f) pick.add(f); }
+  for (const f of [...a.frames].reverse()) { if (pick.size >= n) break; pick.add(f); }
+  return [...pick].slice(0, n).sort((x, y) => x.t - y.t);
+}
+
+async function judge() {
+  const a = auth; if (!a?.plan || a.judging) return;
+  a.judging = true; busy(true); renderAuth();
+  ticking("Judging"); msg("Comparing every view against the real thing…");
+  const pics = pickFrames(a, 10);
+  const lab = (f) => f.shows.length ? f.shows.map((id) => a.cps.find((c) => c.id === id)?.label).filter(Boolean).join(" + ") : "general view";
+  const status = a.cps.map((c) => { const s = a.seen[c.id]; return `- ${c.label}${c.key ? " (KEY)" : ""}: ${s ? s.status + (s.note ? " (" + s.note + ")" : "") : "NOT SEEN"}. Genuine shows: ${c.look}`; }).join("\n");
+  const motion = a.motion.map((m) => { const c = a.cps.find((x) => x.id === m.id); const s = a.seen[m.id]; return `- Motion burst of ${c?.label}: ${s ? s.status + " (" + s.note + ")" : "not judged"}`; }).join("\n");
+  const ans = a.questions.map((q) => `- ${q.q} → ${a.answers[q.id] || "not answered"}`).join("\n");
+  const ask = a.hint.ask ?? num($("ask").value);
+  try {
+    const { data } = await gem([...pics.map((f) => ({ img: f.img })), { text:
+`You are a senior authenticator. Decide whether this flea-market item is GENUINE or a REPLICA/FAKE (reproductions, redials, and frankensteins with aftermarket or replaced parts count as not genuine).
+Item: ${a.name} (${a.plan.origin || ""}).
+Common fakes of it: ${(a.plan.common_fakes || []).join("; ") || "unknown"}.
+The ${pics.length} photos were taken by the buyer turning the item in front of a phone camera. They show, in order: ${pics.map((f, i) => `${i + 1}) ${lab(f)}`).join(", ")}.
+A quick first pass of the checklist gave (re-check everything against the photos yourself):
+${status}
+${motion}
+The buyer's answers about what the camera can't capture:
+${ans || "- none"}
+${ask != null ? "Asking price: $" + ask : ""}
+Rules: one clear, definite sign of a fake is enough for likely_replica. likely_genuine needs the KEY checkpoints seen clearly and everything consistent with genuine. If key checkpoints are NOT SEEN or too blurry to judge, answer inconclusive and say exactly what to show. High-grade replicas exist, so never claim certainty from photos. confidence 0-100 is how sure you are of your verdict. Be concrete about what you actually saw.
+JSON: {"verdict":"likely_genuine|likely_replica|inconclusive","confidence":0,"headline":"one sentence","evidence":[{"point":"what you saw","sign":"genuine|fake|neutral"}],"red_flags":[""],"not_seen":[""],"to_confirm":["how to be sure, e.g. serial lookup, open the case back, a jeweler's test"],"value_if_genuine":0,"value_if_replica":0,"correct_name":""}` }], { kind: "best", think: true });
+    if (auth !== a) return;
+    if (!data?.verdict) throw new Error("No verdict came back. Try again.");
+    clearInterval(tickIv); $("scanTag").hidden = true;
+    a.verdict = data; a.verdictPics = pics;
+    if (data.correct_name) a.name = data.correct_name;
+    navigator.vibrate?.(data.verdict === "likely_replica" ? [60, 60, 60] : 40);
+    fillVerdict(); show("verdictScr");
+  } catch (e) { if (auth === a) handleErr(e); }
+  finally { a.judging = false; busy(false); renderAuth(); }
+}
+
+function verdictLabel(v) {
+  return v.verdict === "likely_genuine" ? ["LIKELY REAL", "real"] : v.verdict === "likely_replica" ? ["LIKELY FAKE", "fake"] : ["CAN'T TELL YET", "unsure"];
+}
+function fillVerdict() {
+  const a = auth, v = a.verdict, [lab, cls] = verdictLabel(v);
+  $("vBadge").className = "vBadge " + cls; $("vLab").textContent = lab;
+  const conf = num(v.confidence); $("vConf").textContent = conf != null ? Math.round(conf) + "% confident" : "";
+  $("vName").textContent = a.name; $("vHead").textContent = v.headline || "";
+  const g = num(v.value_if_genuine) ?? num(a.plan.value_if_genuine) ?? a.hint.val, r = num(v.value_if_replica) ?? num(a.plan.value_if_replica);
+  $("vReal").textContent = money(g); $("vFake").textContent = money(r);
+  const ask = a.hint.ask ?? num($("ask").value);
+  const net = (x) => x - x * 0.136 - 0.4;   // what you'd keep after eBay's fee
+  let adv;
+  if (cls === "fake") adv = r != null ? (ask != null ? (net(r) - ask >= 15 ? "Only buy it priced as a replica: at " + money(ask) + " you'd still clear about " + money(net(r) - ask) + "." : "Pass at " + money(ask) + ". As a replica it's worth about " + money(r) + ".") : "Treat it as a replica, worth about " + money(r) + ". Don't pay more than a fraction of that.") : "Treat it as a replica.";
+  else if (cls === "real") adv = g != null ? (ask != null ? "If it's real, paying " + money(ask) + " leaves about " + money(net(g) - ask) + " after eBay fees." : "If it's real it resells for about " + money(g) + ". Get the asking price.") : "Looks right. Check the price next.";
+  else adv = "Don't pay real-item money yet. Show the missing views below, then tap Get verdict again." + (ask != null && r != null && ask <= r ? " At " + money(ask) + " it's low-risk even if fake." : "");
+  $("vAdvice").textContent = adv;
+  const K = $("vLinks"); K.textContent = "";
+  K.append(el("a", { href: ebay(a.name, true), target: "_blank", rel: "noopener", cls: "o", text: "Sold on eBay" }));
+  const E = $("vEv"); E.textContent = "";
+  for (const x of v.evidence || []) E.append(el("li", { cls: x.sign === "genuine" ? "g" : x.sign === "fake" ? "f" : "", text: (x.sign === "genuine" ? "✓ " : x.sign === "fake" ? "✕ " : "• ") + (x.point || "") }));
+  const F = $("vFlags"); F.textContent = ""; (v.red_flags || []).filter(Boolean).forEach((t) => F.append(el("li", { text: t })));
+  $("vFlagBox").hidden = !F.children.length;
+  const M = $("vMiss"); M.textContent = "";
+  (v.not_seen || []).filter(Boolean).forEach((t) => M.append(el("li", { text: "Not seen: " + t })));
+  (v.to_confirm || []).filter(Boolean).forEach((t) => M.append(el("li", { text: t })));
+  $("vMissBox").hidden = !M.children.length;
+  const T = $("vThumbs"); T.textContent = "";
+  (a.verdictPics || []).forEach((f) => T.append(el("img", { src: f.img, alt: "Captured view" })));
+}
+$("vBack").onclick = $("vMore").onclick = () => { show("scanner"); setMode("auth", true); };
+$("vDone").onclick = () => { show("scanner"); setMode("table"); };

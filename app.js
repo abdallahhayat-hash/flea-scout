@@ -52,9 +52,11 @@ async function candidates(kind) {
   let order = kind === "best" ? [...pro, ...full, ...lite] : kind === "fast" ? [...lite, ...full] : [...full, ...lite];
   if (!order.length) order = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
   const L = store.get("lat", {});
-  // proven fast (answered within 15 s before) → untested → slow
-  const tier = (m) => L[m] == null ? 1 : L[m] <= 15e3 ? 0 : 2;
-  if (kind !== "best") order = order.map((m, i) => [m, i]).sort((a, b) => tier(a[0]) - tier(b[0]) || a[1] - b[1]).map((x) => x[0]);
+  // fast (answered within 6 s) → ok (within 15 s) → untested → slow / never answered.
+  // Within a tier the normal order stays (full Flash before Lite: it finds items more reliably).
+  // For the verdict, Pro models still go first; the Flash fallbacks behind them are ranked the same way.
+  const tier = (m) => kind === "best" && /-pro/.test(m) ? -1 : L[m] == null ? 2 : L[m] <= 6e3 ? 0 : L[m] <= 15e3 ? 1 : 3;
+  order = order.map((m, i) => [m, i]).sort((a, b) => tier(a[0]) - tier(b[0]) || a[1] - b[1]).map((x) => x[0]);
   const cool = store.get("cool", {}), now = Date.now();
   const ok = order.filter((m) => !(cool[m] > now));
   return ok.length ? ok : [order.sort((a, b) => (cool[a] || 0) - (cool[b] || 0))[0]];   // all resting → the one that frees up first

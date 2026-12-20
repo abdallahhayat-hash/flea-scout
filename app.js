@@ -60,10 +60,14 @@ async function gem(parts, { kind = "smart", search = false } = {}) {
     contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
     generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
   };
+  // Thinking makes Flash much slower; keep it minimal for quick answers at the stall.
+  const noThink = store.get("think." + m, true);
+  if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
   if (search) body.tools = [{ google_search: {} }];
   const r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body) });
   if (!r.ok) {
     const t = await r.text();
+    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); return gem(parts, { kind, search }); }
     if (search && r.status === 400) return gem(parts, { kind });          // search tool not available → answer without it
     if (r.status === 404) { store.set("models", null); }
     throw apiErr(r.status, t);
@@ -183,6 +187,7 @@ function busy(on) { document.querySelector(".dot").classList.toggle("busy", on);
 
 let coolUntil = 0;
 function handleErr(e) {
+  clearInterval(tickIv); $("scanTag").hidden = true;
   if (e.code === "rate") { coolUntil = Date.now() + 20000; msg("Free limit hit — pausing 20 s", true); }
   else msg(e.message || String(e), true);
 }
@@ -224,6 +229,7 @@ function tableTick(g, steady) {
 async function scanTable(g) {
   tbl.inflight = true; busy(true); msg(tbl.items.length ? "Updating…" : "Scanning the table…");
   const ref = g, vw = video.videoWidth, vh = video.videoHeight, img = frameJpeg(1280);
+  tbl.pendingImg = img;
   try {
     const { data } = await gem([{ img }, { text:
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
@@ -232,7 +238,7 @@ Set pick:true on the 1-3 items most worth picking up and inspecting, with a one-
 JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"ask":null,"score":0,"pick":false,"why":""}]}` }], { kind: "smart" });
     const items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
     if (mode !== "table") return;
-    Object.assign(tbl, { items, ref, vw, vh, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
+    Object.assign(tbl, { items, ref, vw, vh, img: tbl.pendingImg, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
     $("layer").classList.remove("stale");
     buildTags(); placeTags();
     $("countLbl").textContent = items.length + " items";
@@ -249,7 +255,11 @@ function buildTags() {
     const price = it.ask != null ? "$" + num(it.ask) + " ask" : range(num(it.low), num(it.high));
     const label = (it.pick ? "CHECK THIS ONE · " : nm ? nm + " · " : "") + price;
     it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") });
-    it.tagEl.onclick = () => { pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high) }; setMode("item"); };
+    it.tagEl.onclick = async () => {
+      const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
+      pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high), crop };
+      setMode("item");
+    };
     L.append(it.ringEl, it.tagEl);
   }
 }
@@ -265,6 +275,16 @@ function placeTags() {
   }
 }
 addEventListener("resize", placeTags);
+async function cropBox(dataUrl, box) {
+  const im = new Image(); im.src = dataUrl; await im.decode();
+  let [y1, x1, y2, x2] = box.map((v) => Number(v) / 1000);
+  const px = (x2 - x1) * 0.2, py = (y2 - y1) * 0.2;
+  x1 = Math.max(0, x1 - px); y1 = Math.max(0, y1 - py); x2 = Math.min(1, x2 + px); y2 = Math.min(1, y2 + py);
+  const sw = (x2 - x1) * im.width, sh = (y2 - y1) * im.height, k = Math.min(1, 1024 / Math.max(sw, sh));
+  const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(sw * k)); c.height = Math.max(1, Math.round(sh * k));
+  c.getContext("2d").drawImage(im, x1 * im.width, y1 * im.height, sw, sh, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.85);
+}
 
 /* ================= ITEM MODE ================= */
 let item = null;
@@ -277,6 +297,13 @@ function startItem(hint) {
   if (hint?.low != null) $("cRes").textContent = range(hint.low, hint.high);
   setVerdict(); $("moreBtn").hidden = true; $("countLbl").textContent = "";
   msg("Hold the item inside the frame");
+  if (hint?.crop) {
+    // Start at once from the table frame; price lookup runs in parallel with identification.
+    const g = grayFull(); if (g) item.keys.push(g);
+    item.inflight = true; busy(true); item.lastCap = Date.now();
+    if (hint.name) getPrice(hint.name, "", hint.name);
+    identify(hint.crop).catch(handleErr).finally(() => { item.inflight = false; busy(false); });
+  }
 }
 function itemTick(g, steady, sh) {
   $("reticle").classList.toggle("steady", steady);
@@ -290,11 +317,19 @@ function itemTick(g, steady, sh) {
   captureSide(g);
 }
 const nextStep = () => item.steps.find((s) => !s.done);
+let tickIv = 0;
+function ticking(label) {
+  clearInterval(tickIv);
+  const t0 = Date.now(), tag = $("scanTag"); tag.hidden = false;
+  const upd = () => { tag.textContent = label + "… " + Math.round((Date.now() - t0) / 1000) + "s"; };
+  upd(); tickIv = setInterval(upd, 500);
+  return () => clearInterval(tickIv);
+}
 
 async function captureSide(g) {
   item.keys.push(g); item.lastCap = Date.now(); item.inflight = true; busy(true);
   const vw = video.videoWidth, vh = video.videoHeight;
-  const img = frameJpeg(1280, [vw * 0.08, vh * 0.2, vw * 0.84, vh * 0.6]);
+  const img = frameJpeg(1024, [vw * 0.08, vh * 0.2, vw * 0.84, vh * 0.6]);
   navigator.vibrate?.(25);
   try {
     if (!item.info) await identify(img);
@@ -304,7 +339,7 @@ async function captureSide(g) {
 }
 
 async function identify(img) {
-  $("scanTag").hidden = false; $("scanTag").textContent = "Identifying…"; msg("Identifying…");
+  const stop = ticking("Identifying"); msg("Keep it in view");
   const h = item.hint;
   const { data } = await gem([{ img }, { text:
 `You are an expert appraiser and reseller at a flea market.${h?.name ? " The buyer thinks it may be: " + h.name + "." : ""}
@@ -313,17 +348,20 @@ Plan an inspection: the 2-4 most useful extra views to judge if it's ORIGINAL (n
 Give initial scores from this view only (null if you can't judge yet).
 JSON: {"name":"","origin":"country · era","description":"2 sentences","ebay_query":"3-7 words","asking_seen":null,"steps":[{"label":"Case back","checks":"what it verifies"}],"original_pct":null,"condition_pct":null,"findings":[{"part":"Dial","status":"ok|warn|bad","note":"2-4 words"}],"red_flags":[]}` }]);
   if (!data?.name) throw new Error("Couldn't identify — try a closer, brighter view.");
+  stop();
   item.frames.push({ img, label: "Front" });
   item.info = data; item.steps = (data.steps || []).slice(0, 4).map((s) => ({ ...s, done: false }));
   item.orig = num(data.original_pct); item.cond = num(data.condition_pct); item.finds = data.findings || []; item.flags = data.red_flags || [];
   if (data.asking_seen != null && !$("ask").value) $("ask").value = num(data.asking_seen) ?? "";
-  renderItem(); getPrice();
+  renderItem();
+  const same = (a, b) => { const w = (x) => new Set(String(x || "").toLowerCase().match(/[a-z0-9]+/g) || []); const A = w(a), B = w(b); let n = 0; A.forEach((x) => B.has(x) && n++); return n >= Math.min(A.size, B.size) * 0.5; };
+  if (!item.pricedFor || !same(item.pricedFor, data.name)) getPrice();
 }
 
 async function inspect(img) {
   const step = nextStep();
   const label = step?.label || "Extra view";
-  $("scanTag").hidden = false; $("scanTag").textContent = "Scanning " + label.toLowerCase() + "…"; msg("Scanning " + label.toLowerCase() + "…");
+  const stop = ticking("Scanning " + label.toLowerCase()); msg("Keep it in view");
   item.frames.push({ img, label });
   const frames = item.frames.slice(-6);
   const { data } = await gem([...frames.map((f) => ({ img: f.img })), { text:
@@ -331,6 +369,7 @@ async function inspect(img) {
 The photos are, in order: ${frames.map((f, i) => `${i + 1}) ${f.label}`).join(", ")}. The newest one is meant to show the "${label}" (${step?.checks || ""}); if it shows a different part, say which.
 Using ALL photos update: original_pct 0-100 (likelihood everything is original/authentic: logo font, markings, engravings, matching period-correct parts; lower it for any sign of fake, redial or replaced parts), condition_pct 0-100 (scratches, wear, damage, missing parts), findings per part so far, step_result one short line, red_flags, correct_name (same name unless the new view changed it).
 JSON: {"shows":"part shown","original_pct":0,"condition_pct":0,"findings":[{"part":"","status":"ok|warn|bad","note":""}],"step_result":"","red_flags":[],"correct_name":""}` }]);
+  stop();
   if (!data) return;
   if (step) { step.done = true; step.result = data.step_result; }
   item.orig = num(data.original_pct) ?? item.orig; item.cond = num(data.condition_pct) ?? item.cond;
@@ -342,15 +381,15 @@ JSON: {"shows":"part shown","original_pct":0,"condition_pct":0,"findings":[{"par
   if (renamed) getPrice();
 }
 
-async function getPrice() {
-  const id = item.id, q = item.info.ebay_query || item.info.name;
+async function getPrice(name = item.info.name, origin = item.info.origin || "", q = item.info.ebay_query || item.info.name) {
+  const id = item.id; item.pricedFor = name;
   try {
     const { data, sources } = await gem([{ text:
-`Search the web for what this sells for on eBay: "${item.info.name}" (${item.info.origin || ""}). Search hint: ${q}.
+`Search the web for what this sells for on eBay: "${name}" (${origin}). Search hint: ${q}.
 Prefer recently SOLD eBay listings, then active listings; price guides are fine as support. Note how condition and originality move price.
 Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active","url":""}]}
 Only include listings you actually found.` }], { search: true });
-    if (!item || item.id !== id || !data) return;
+    if (!item || item.id !== id || !data || item.pricedFor !== name) return;
     item.price = data; item.sources = sources || [];
     renderItem();
   } catch (e) { if (e.code === "rate") coolUntil = Date.now() + 20000; }

@@ -86,3 +86,15 @@ dialog label{display:flex;flex-direction:column;gap:4px;font-weight:700}
 .row{display:flex;gap:12px;align-items:center}
 @media(prefers-reduced-motion:reduce){.dot.busy{animation:none}.tagx,.ring{transition:none}}
 @media(max-width:520px){.cols{grid-template-columns:repeat(4,minmax(0,1fr))}.cols .verdict{grid-column:1/-1;text-align:center}.cols b{font-size:16px}}
+.card h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+/* Landscape: keep the info card in the top-left corner, clear of the notch, so the item stays visible */
+@media (orientation:landscape){
+ .hudTop{left:max(10px,env(safe-area-inset-left));right:auto;width:min(520px,52vw);top:max(8px,env(safe-area-inset-top))}
+ .card{padding:8px 12px}.card h2{font-size:16px}.cols b{font-size:15px}
+ .cols{grid-template-columns:repeat(4,minmax(0,1fr)) auto}.cols .verdict{grid-column:auto}
+ .reticle{left:auto;right:max(14%,env(safe-area-inset-right));width:34%;top:18%;bottom:24%}
+ .scanTag{left:auto;right:calc(max(14%,env(safe-area-inset-right)) + 17%);transform:translateX(50%);bottom:calc(24% - 16px)}
+ .finds{left:auto;right:max(10px,env(safe-area-inset-right));width:52%;top:30%}
+ .hudBottom{padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}
+ .msg{margin-bottom:8px;font-size:15px}
+}

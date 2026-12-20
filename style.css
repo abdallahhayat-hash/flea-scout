@@ -171,3 +171,5 @@ fieldset.q input:focus-visible+span{outline:3px solid var(--mint)}
 #video{inset:auto;left:0;top:0;object-fit:fill}
 .pillbar{cursor:pointer}
 .diag{padding:6px 12px;border-radius:12px;background:#000c;font:11px/1.4 ui-monospace,monospace;color:var(--ink);word-break:break-word}
+#errBox{position:fixed;left:8px;right:8px;bottom:calc(96px + env(safe-area-inset-bottom));z-index:50;padding:8px 10px;border-radius:10px;background:#3a0b07f2;color:#ffd7d2;font:12px/1.4 ui-monospace,monospace;word-break:break-word}
+.ver{color:var(--mute);font-size:12px}

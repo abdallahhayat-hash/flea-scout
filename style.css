@@ -98,3 +98,6 @@ dialog label{display:flex;flex-direction:column;gap:4px;font-weight:700}
  .hudBottom{padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}
  .msg{margin-bottom:8px;font-size:15px}
 }
+.pillbar>*{white-space:nowrap}
+#modeLbl{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis}
+.pillbar .right{flex:none}

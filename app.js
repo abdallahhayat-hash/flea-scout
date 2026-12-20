@@ -90,6 +90,7 @@ function parseJson(t) {
 async function openSettings() {
   $("apiKey").value = key();
   $("every").value = String(store.get("every", 5));
+  $("gold").value = String(store.get("gold", 500));
   const sel = $("model"); sel.length = 1;
   try { if (key()) for (const n of (await listModels()).sort((a, b) => ver(b) - ver(a))) sel.append(el("option", { value: n, text: n })); } catch {}
   sel.value = store.get("model", "");
@@ -100,7 +101,7 @@ $("setForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const k = $("apiKey").value.trim();
   if (k !== key()) store.set("models", null);
-  store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value);
+  store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   keyNote();
 });
 $("openSet").onclick = openSettings;
@@ -234,16 +235,20 @@ async function scanTable(g) {
     const { data } = await gem([{ img }, { text:
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
 Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null), and a 0-100 flip score (value vs typical flea-market price, brand/era cues, desirability).
-Set pick:true on the 1-3 items most worth picking up and inspecting, with a one-line reason. Be realistic: most items are worth little.
-JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"ask":null,"score":0,"pick":false,"why":""}]}` }], { kind: "smart" });
+Also give "value": your single best estimate of its eBay resale in USD, and for anything worth $100+ a one-line "why" (brand, model, era cues). Be realistic: most items are worth little, but do not undervalue recognizable brands (e.g. Rolex/Tudor/Omega watches, Apple laptops, designer bags).
+JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }], { kind: "smart" });
+    const gold = store.get("gold", 500);
     const items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
+    // Gold "CHECK THIS" = estimated resale at or above the threshold (default $500)
+    for (const i of items) { i.val = num(i.value) ?? (num(i.low) != null && num(i.high) != null ? (num(i.low) + num(i.high)) / 2 : num(i.low)); i.pick = i.val != null && i.val >= gold; }
     if (mode !== "table") return;
     Object.assign(tbl, { items, ref, vw, vh, img: tbl.pendingImg, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
     $("layer").classList.remove("stale");
     buildTags(); placeTags();
-    $("countLbl").textContent = items.length + " items";
-    const pick = items.find((i) => i.pick);
-    msg(pick ? "Check: " + pick.name + (pick.why ? " — " + pick.why : "") : items.length ? "Tap a tag to inspect it" : "No items found — move closer");
+    const picks = items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
+    $("countLbl").textContent = items.length + " items" + (picks.length ? " · " + picks.length + " to check" : "");
+    const top = picks[0];
+    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any tag to inspect it" : "No items found — move closer");
   } catch (e) { handleErr(e); }
   finally { tbl.inflight = false; busy(false); }
 }
@@ -251,10 +256,9 @@ function buildTags() {
   const L = $("layer"); L.textContent = "";
   for (const it of tbl.items.slice().sort((a, b) => a.pick - b.pick)) {
     it.ringEl = el("div", { cls: "ring" + (it.pick ? " pick" : "") });
-    const nm = String(it.short || it.name || "").slice(0, 22);
-    const price = it.ask != null ? "$" + num(it.ask) + " ask" : range(num(it.low), num(it.high));
-    const label = (it.pick ? "CHECK THIS ONE · " : nm ? nm + " · " : "") + price;
-    it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") });
+    const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
+    const label = it.pick ? "CHECK THIS · " + price : price + (it.ask != null ? " (ask $" + num(it.ask) + ")" : "");
+    it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") + ", about " + price, title: it.name || "" });
     it.tagEl.onclick = async () => {
       const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
       pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high), crop };

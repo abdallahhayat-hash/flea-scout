@@ -51,6 +51,8 @@ async function candidates(kind) {
   const pro = list.filter((n) => /-pro/.test(n)).sort(rank);
   let order = kind === "best" ? [...pro, ...full, ...lite] : kind === "fast" ? [...lite, ...full] : [...full, ...lite];
   if (!order.length) order = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
+  const L = store.get("lat", {});
+  if (kind !== "best") order = order.map((m, i) => [m, i]).sort((a, b) => ((L[a[0]] || 0) > 15e3) - ((L[b[0]] || 0) > 15e3) || a[1] - b[1]).map((x) => x[0]);
   const cool = store.get("cool", {}), now = Date.now();
   const ok = order.filter((m) => !(cool[m] > now));
   return ok.length ? ok : [order.sort((a, b) => (cool[a] || 0) - (cool[b] || 0))[0]];   // all resting → the one that frees up first
@@ -75,40 +77,90 @@ function apiErr(status, body, m) {
   return e;
 }
 // parts: [{img:dataUrl}|{text}]. Returns {data, sources}
-// onText(textSoFar): stream the answer (server-sent events) so the caller can show results as they arrive.
-async function gem(parts, { kind = "smart", search = false, think = false, onText = null } = {}) {
+// Gemini 3 thinking level per model ("minimal" is fastest); falls back if a model rejects it.
+function thinkCfg(m, quick) {
+  if (/-pro/.test(m)) return null;
+  if (ver(m) >= 3) { const lv = store.get("tl." + m, quick ? "minimal" : "low"); const use = lv === "minimal" && !quick ? "low" : lv; return use === "off" ? null : { thinkingLevel: use }; }
+  return store.get("think." + m, true) ? { thinkingBudget: 0 } : null;
+}
+function thinkFallback(m) {
+  if (ver(m) >= 3) { const lv = store.get("tl." + m, "minimal"); store.set("tl." + m, lv === "minimal" ? "low" : "off"); }
+  else store.set("think." + m, false);
+}
+// how fast each model answers on this key (ms to first byte); slow ones drop to the back of the queue
+const lat = { get: () => store.get("lat", {}), set(m, ms) { const L = lat.get(); L[m] = L[m] ? Math.round(L[m] * 0.5 + ms * 0.5) : ms; store.set("lat", L); } };
+function raceOk(calls, ms) {
+  return new Promise((res) => {
+    let left = calls.length; const t = setTimeout(() => res(null), ms);
+    for (const c of calls) c.done.then((x) => { if (x.r?.ok) { clearTimeout(t); res(c); } else if (--left === 0) { clearTimeout(t); res(null); } });
+  });
+}
+// onText(textSoFar): stream the answer so the caller can show results as they arrive.
+// hedge: if the first model hasn't started answering after this many ms, ask the next model too; first answer wins.
+async function gem(parts, { kind = "smart", search = false, think = false, onText = null, hedge = 0, quick = false } = {}) {
   if (!key()) { const e = new Error("Add your free Gemini key in Settings."); e.code = "key"; throw e; }
   const tried = new Set();
   let last = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const m = (await candidates(kind)).find((x) => !tried.has(x));
-    if (!m) break;
+  const call = (m) => {
     const body = {
       contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
       generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
     };
-    // Thinking makes Flash much slower; keep it minimal for quick answers at the stall (Pro always thinks).
-    const noThink = !think && !/-pro/.test(m) && store.get("think." + m, true);
-    if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
+    const tc = think ? null : thinkCfg(m, quick);
+    if (tc) body.generationConfig.thinkingConfig = tc;
     if (search) body.tools = [{ google_search: {} }];
-    let r;
-    const ctl = new AbortController(), limit = /-pro/.test(m) || think ? 120e3 : search ? 60e3 : 40e3;
-    const timer = setTimeout(() => ctl.abort(), limit);
-    diag.model = m; diag.status = "waiting"; diag.t0 = Date.now();
+    const ctl = new AbortController(), t0 = Date.now();
     const url = onText ? `${API}/models/${m}:streamGenerateContent?alt=sse` : `${API}/models/${m}:generateContent`;
-    try { r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body), signal: ctl.signal }); }
-    catch (err) {
-      clearTimeout(timer);
-      if (ctl.signal.aborted) {             // Google didn't answer in time → rest this model, try the next
-        diag.status = "timeout"; last = { status: 408, body: JSON.stringify({ error: { message: "no answer in " + limit / 1000 + " s" } }), m };
-        if (!store.get("model", "")) { const cool = store.get("cool", {}); cool[m] = Date.now() + 10 * 60e3; store.set("cool", cool); }
-        tried.add(m); continue;
-      }
-      diag.status = "offline"; const e = new Error("No connection to Google. Check your signal."); e.code = "net"; throw e;
+    const c = { m, ctl, t0, thinkSet: !!tc, res: undefined };
+    c.done = fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body), signal: ctl.signal })
+      .then((r) => ({ r }), (err) => ({ err })).then((x) => (c.res = x));
+    return c;
+  };
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const cands = (await candidates(kind)).filter((x) => !tried.has(x));
+    if (!cands.length) break;
+    const limit = /-pro/.test(cands[0]) || think ? 120e3 : search ? 60e3 : 40e3;
+    const calls = [call(cands[0])];
+    diag.model = cands[0]; diag.status = "waiting"; diag.t0 = Date.now();
+    let win = await raceOk(calls, hedge && cands[1] ? hedge : limit);
+    if (!win && hedge && cands[1] && calls[0].res === undefined) {
+      calls.push(call(cands[1])); diag.model = cands[0] + " + " + cands[1];
+      win = await raceOk(calls, limit - hedge);
     }
-    clearTimeout(timer);
-    diag.status = r.status + " in " + ((Date.now() - diag.t0) / 1000).toFixed(1) + "s";
-    if (r.ok && onText && r.body?.getReader) {
+    for (const c of calls) if (c !== win && c.res === undefined) { c.ctl.abort(); lat.set(c.m, 30e3); }   // too slow: remember it
+    if (!win) {
+      // nothing usable: sort out why for each model we asked
+      let netErr = 0, retry = false;
+      for (const c of calls) {
+        tried.add(c.m);
+        const x = c.res;
+        if (x === undefined) {                                     // never answered
+          last = { status: 408, body: JSON.stringify({ error: { message: "no answer in " + Math.round((Date.now() - c.t0) / 1000) + " s" } }), m: c.m };
+          if (!store.get("model", "")) { const cool = store.get("cool", {}); cool[c.m] = Date.now() + 10 * 60e3; store.set("cool", cool); }
+          continue;
+        }
+        if (x.err) { netErr++; continue; }
+        const t = await x.r.text();
+        last = { status: x.r.status, body: t, m: c.m };
+        if (c.thinkSet && x.r.status === 400 && /think/i.test(t)) { thinkFallback(c.m); tried.delete(c.m); retry = true; continue; }
+        if (search && x.r.status === 400 && /tool|search|ground/i.test(t)) { search = false; tried.delete(c.m); retry = true; continue; }
+        if (store.get("model", "")) continue;
+        if (x.r.status === 429 || x.r.status === 404 || x.r.status >= 500 || (x.r.status === 400 && !/API key/i.test(t))) {
+          restModel(c.m, x.r.status, t);
+          if (x.r.status === 404) store.set("models2", null);
+        }
+      }
+      diag.status = last ? (last.status === 408 ? "no answer" : "error " + last.status) : "offline";
+      if (netErr === calls.length) { const e = new Error("No connection to Google. Check your signal."); e.code = "net"; throw e; }
+      if (retry) { attempt--; continue; }
+      if (store.get("model", "") || (last && (last.status === 403 || /API key/i.test(last.body)))) break;
+      continue;
+    }
+    const { m, ctl, t0 } = win, r = win.res.r;
+    lat.set(m, Date.now() - t0);
+    diag.model = m; diag.status = "answering after " + ((Date.now() - t0) / 1000).toFixed(1) + "s";
+    store.set("lastModel", m);
+    if (onText && r.body?.getReader) {
       // Streaming: read chunks as Google writes them; give up if it goes quiet for 25 s.
       const rd = r.body.getReader(), dec = new TextDecoder();
       let buf = "", text = "", fin = "", idle = setTimeout(() => ctl.abort(), 25e3);
@@ -123,40 +175,25 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
             const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
             if (!line.startsWith("data:")) continue;
             let j; try { j = JSON.parse(line.slice(5)); } catch { continue; }
-            const c = j.candidates?.[0];
-            text += (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
-            fin = c?.finishReason || j.promptFeedback?.blockReason || fin;
+            const cand = j.candidates?.[0];
+            text += (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
+            fin = cand?.finishReason || j.promptFeedback?.blockReason || fin;
           }
-          diag.status = "receiving " + ((Date.now() - diag.t0) / 1000).toFixed(1) + "s";
           try { onText(text); } catch {}
         }
       } catch { /* stalled: use what we have */ }
       clearTimeout(idle);
-      diag.status = "200 in " + ((Date.now() - diag.t0) / 1000).toFixed(1) + "s (stream)";
-      store.set("lastModel", m);
+      diag.status = "done in " + ((Date.now() - t0) / 1000).toFixed(1) + "s";
       if (!text) { last = { status: 200, body: JSON.stringify({ error: { message: "empty answer (" + (fin || "stream stopped") + ")" } }), m }; tried.add(m); continue; }
       return { data: parseJson(text), sources: [], text };
     }
-    if (r.ok) {
-      const j = await r.json();
-      const c = j.candidates?.[0];
-      const text = (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
-      store.set("lastModel", m);
-      if (!text) { last = { status: 200, body: JSON.stringify({ error: { message: "empty answer (" + (c?.finishReason || j.promptFeedback?.blockReason || "no reason") + ")" } }), m }; tried.add(m); continue; }
-      const sources = (c?.groundingMetadata?.groundingChunks || []).map((g) => g.web).filter(Boolean);
-      return { data: parseJson(text), sources };
-    }
-    const t = await r.text();
-    last = { status: r.status, body: t, m };
-    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); attempt--; continue; }
-    if (search && r.status === 400 && /tool|search|ground/i.test(t)) { search = false; attempt--; continue; }  // no search tool → answer without it
-    if (store.get("model", "")) break;                       // user picked one model in Settings: don't switch
-    if (r.status === 429 || r.status === 404 || (r.status >= 500) || (r.status === 400 && !/API key/i.test(t))) {
-      restModel(m, r.status, t); tried.add(m);
-      if (r.status === 404) store.set("models2", null);
-      continue;                                               // try the next model
-    }
-    break;
+    const j = await r.json();
+    diag.status = "done in " + ((Date.now() - t0) / 1000).toFixed(1) + "s";
+    const cand = j.candidates?.[0];
+    const text = (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
+    if (!text) { last = { status: 200, body: JSON.stringify({ error: { message: "empty answer (" + (cand?.finishReason || j.promptFeedback?.blockReason || "no reason") + ")" } }), m }; tried.add(m); continue; }
+    const sources = (cand?.groundingMetadata?.groundingChunks || []).map((g) => g.web).filter(Boolean);
+    return { data: parseJson(text), sources };
   }
   if (!last) { const e = new Error("No Gemini model available for this key."); e.code = "api"; throw e; }
   throw apiErr(last.status, last.body, last.m);
@@ -183,7 +220,7 @@ async function openSettings() {
 $("setForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const k = $("apiKey").value.trim();
-  if (k !== key()) { store.set("models2", null); store.set("cool", {}); }
+  if (k !== key()) { store.set("models2", null); store.set("cool", {}); store.set("lat", {}); }
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   keyNote();
 });
@@ -201,11 +238,22 @@ $("testKey").onclick = async () => {
     for (const m of (await candidates("smart")).slice(0, 4)) {
       out.textContent = lines.concat("Testing " + m + "…").join("\n");
       const body = { contents: [{ role: "user", parts: [{ text: 'Reply with {"ok":true}' }] }], generationConfig: { responseMimeType: "application/json" } };
-      if (!/-pro/.test(m)) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
-      const r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body) });
-      const t = r.ok ? "" : await r.text();
-      if (!r.ok) restModel(m, r.status, t);
-      lines.push((r.ok ? "✓ " : "✕ ") + m + (r.ok ? "  works" : "  " + r.status + " " + googleMsg(t).split(/\n|\. For more/)[0].slice(0, 90)));
+      const tc = thinkCfg(m, true); if (tc) body.generationConfig.thinkingConfig = tc;
+      const t0 = Date.now(), ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 20e3);
+      let r = null; try { r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body), signal: ctl.signal }); } catch {}
+      clearTimeout(to);
+      const sec = ((Date.now() - t0) / 1000).toFixed(1) + "s";
+      if (!r) { lat.set(m, 30e3); lines.push("✕ " + m + "  no answer in 20 s (skipped from now on)"); continue; }
+      let t = r.ok ? "" : await r.text();
+      if (!r.ok && r.status === 400 && /think/i.test(t) && tc) {         // model wants another thinking setting: retry once
+        thinkFallback(m); const tc2 = thinkCfg(m, true);
+        if (tc2) body.generationConfig.thinkingConfig = tc2; else delete body.generationConfig.thinkingConfig;
+        r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body) }).catch(() => null);
+        if (!r) { lines.push("✕ " + m + "  no connection"); continue; }
+        t = r.ok ? "" : await r.text();
+      }
+      if (r.ok) lat.set(m, Date.now() - t0); else restModel(m, r.status, t);
+      lines.push((r.ok ? "✓ " : "✕ ") + m + (r.ok ? "  works · " + sec : "  " + r.status + " " + googleMsg(t).split(/\n|\. For more/)[0].slice(0, 90)));
     }
     const good = lines.filter((l) => l.startsWith("✓")).length;
     out.textContent = lines.join("\n") + "\n" + (good ? "Scanning will use the ✓ models." : "No model answered. If it says quota, the free limit is used up until tomorrow.");
@@ -386,7 +434,7 @@ async function scanTable(g, photo) {
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
 Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null), and a 0-100 flip score (value vs typical flea-market price, brand/era cues, desirability).
 Also give "value": your single best estimate of its eBay resale in USD, and for anything worth $100+ a one-line "why" (brand, model, era cues). Be realistic: most items are worth little, but do not undervalue recognizable brands (e.g. Rolex/Tudor/Omega watches, Apple laptops, designer bags).
-JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }], { kind: "smart", onText: (t) => partialItems(t, { ref, vw, vh, img, photo }) });
+JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }], { kind: "smart", hedge: 6000, quick: true, onText: (t) => partialItems(t, { ref, vw, vh, img, photo }) });
     const gold = store.get("gold", 500);
     let items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
     if (!items.length && streamed.length) items = streamed;     // answer cut off: keep the items that did arrive
@@ -570,7 +618,7 @@ async function identify(img) {
 Identify the item held up in this photo as precisely as possible (brand, model, line, country, era). Read visible text, logos, marks.
 Plan an inspection: the 2-4 most useful extra views to judge if it's ORIGINAL (not fake, reproduction, redial or replaced parts) and its CONDITION — e.g. for a watch: case back, dial & logo close-up, crown & pushers, bracelet & clasp. Short labels.
 Give initial scores from this view only (null if you can't judge yet).
-JSON: {"name":"","origin":"country · era","description":"2 sentences","ebay_query":"3-7 words","asking_seen":null,"steps":[{"label":"Case back","checks":"what it verifies"}],"original_pct":null,"condition_pct":null,"findings":[{"part":"Dial","status":"ok|warn|bad","note":"2-4 words"}],"red_flags":[]}` }]);
+JSON: {"name":"","origin":"country · era","description":"2 sentences","ebay_query":"3-7 words","asking_seen":null,"steps":[{"label":"Case back","checks":"what it verifies"}],"original_pct":null,"condition_pct":null,"findings":[{"part":"Dial","status":"ok|warn|bad","note":"2-4 words"}],"red_flags":[]}` }], { hedge: 8000 });
   if (!data?.name) throw new Error("Couldn't identify — try a closer, brighter view.");
   stop();
   item.frames.push({ img, label: "Front" });

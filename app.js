@@ -57,6 +57,7 @@ async function candidates(kind) {
   // For the verdict, Pro models still go first; the Flash fallbacks behind them are ranked the same way.
   const tier = (m) => kind === "best" && /-pro/.test(m) ? -1 : L[m] == null ? 2 : L[m] <= 6e3 ? 0 : L[m] <= 15e3 ? 1 : 3;
   order = order.map((m, i) => [m, i]).sort((a, b) => tier(a[0]) - tier(b[0]) || a[1] - b[1]).map((x) => x[0]);
+  if (store.get("groqKey", "")) order.push("groq");          // free backup provider, always tried last
   const cool = store.get("cool", {}), now = Date.now();
   const ok = order.filter((m) => !(cool[m] > now));
   return ok.length ? ok : [order.sort((a, b) => (cool[a] || 0) - (cool[b] || 0))[0]];   // all resting → the one that frees up first
@@ -99,6 +100,39 @@ function raceOk(calls, ms) {
     for (const c of calls) c.done.then((x) => { if (x.r?.ok) { clearTimeout(t); res(c); } else if (--left === 0) { clearTimeout(t); res(null); } });
   });
 }
+/* ---- Groq: free backup when Gemini is slow or out of quota (OpenAI-style API) ---- */
+const GROQ = "https://api.groq.com/openai/v1";
+async function groqModel() {
+  const forced = store.get("groqModel", ""); if (forced) return forced;
+  const c = store.get("groqModels", null);
+  if (c && Date.now() - c.t < 864e5 && c.id) return c.id;
+  const r = await fetch(GROQ + "/models", { headers: { authorization: "Bearer " + store.get("groqKey", "") } });
+  if (!r.ok) throw Object.assign(new Error("Groq key not accepted"), { status: r.status });
+  const ids = ((await r.json()).data || []).map((m) => m.id);
+  // vision-capable families, best first
+  const pref = [/llama-4-maverick/i, /qwen.*3\.[6-9]/i, /qwen.*vl/i, /llama-4-scout/i, /vision/i];
+  let id = ""; for (const re of pref) { id = ids.find((x) => re.test(x)); if (id) break; }
+  id = id || "meta-llama/llama-4-scout-17b-16e-instruct";
+  store.set("groqModels", { t: Date.now(), id });
+  return id;
+}
+function groqCall(parts, { search }) {
+  const ctl = new AbortController(), t0 = Date.now();
+  const c = { m: "groq", groq: true, ctl, t0, thinkSet: false, res: undefined, model: "" };
+  // Groq takes at most a few images per request: keep the last 3
+  const imgs = parts.filter((p) => p.img).slice(-3), texts = parts.filter((p) => !p.img);
+  const content = [...imgs.map((p) => ({ type: "image_url", image_url: { url: p.img } })), ...texts.map((p) => ({ type: "text", text: p.text + (search ? "\n(You cannot browse the web: estimate from what you know and leave listings empty.)" : "") }))];
+  c.done = groqModel().then((model) => {
+    c.model = model;
+    const send = (jsonMode) => fetch(GROQ + "/chat/completions", { method: "POST", signal: ctl.signal,
+      headers: { "content-type": "application/json", authorization: "Bearer " + store.get("groqKey", "") },
+      body: JSON.stringify({ model, temperature: 0.2, max_completion_tokens: 4096, messages: [{ role: "user", content }], ...(jsonMode ? { response_format: { type: "json_object" } } : {}) }) });
+    return send(true).then(async (r) => r.status === 400 ? send(false) : r);
+  }).then((r) => ({ r }), (err) => ({ err: err.status ? null : err, r: err.status ? new Response(JSON.stringify({ error: { message: err.message } }), { status: err.status }) : undefined }))
+    .then((x) => (c.res = x.r ? { r: x.r } : { err: x.err }));
+  return c;
+}
+
 // onText(textSoFar): stream the answer so the caller can show results as they arrive.
 // hedge: if the first model hasn't started answering after this many ms, ask the next model too; first answer wins.
 async function gem(parts, { kind = "smart", search = false, think = false, onText = null, hedge = 0, quick = false } = {}) {
@@ -106,6 +140,7 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
   const tried = new Set();
   let last = null;
   const call = (m) => {
+    if (m === "groq") return groqCall(parts, { search, think });
     const body = {
       contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
       generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
@@ -164,6 +199,14 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
       continue;
     }
     const { m, ctl, t0 } = win, r = win.res.r;
+    if (win.groq) {                                    // OpenAI-style answer from Groq
+      const j = await r.json();
+      const text = j.choices?.[0]?.message?.content || "";
+      lat.set(m, Date.now() - t0); diag.model = "groq " + win.model; diag.status = "done in " + ((Date.now() - t0) / 1000).toFixed(1) + "s";
+      if (!text) { last = { status: 200, body: JSON.stringify({ error: { message: "empty answer from Groq" } }), m }; tried.add(m); continue; }
+      if (onText) try { onText(text); } catch {}
+      return { data: parseJson(text), sources: [], text };
+    }
     lat.set(m, Date.now() - t0);
     diag.model = m; diag.status = "answering after " + ((Date.now() - t0) / 1000).toFixed(1) + "s";
     store.set("lastModel", m);
@@ -215,7 +258,7 @@ function parseJson(t) {
 
 /* ================= settings ================= */
 async function openSettings() {
-  $("apiKey").value = key();
+  $("apiKey").value = key(); $("groqKey").value = store.get("groqKey", ""); $("ebayUrl").value = store.get("ebayUrl", "");
   $("every").value = String(store.get("every", 5));
   $("gold").value = String(store.get("gold", 500));
   const sel = $("model"); sel.length = 1;
@@ -229,6 +272,8 @@ $("setForm").addEventListener("submit", (e) => {
   const k = $("apiKey").value.trim();
   if (k !== key() && k !== store.get("latKeyTail", "")) { store.set("models2", null); store.set("cool", {}); store.set("lat", {}); }
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
+  const gk = $("groqKey").value.trim(); if (gk !== store.get("groqKey", "")) { store.set("groqModels", null); const cool = store.get("cool", {}); delete cool.groq; store.set("cool", cool); }
+  store.set("groqKey", gk); store.set("ebayUrl", $("ebayUrl").value.trim().replace(/\/+$/, ""));
   keyNote();
 });
 $("openSet").onclick = openSettings;
@@ -273,7 +318,24 @@ $("testKey").onclick = async () => {
       show();
     }));
     const good = models.filter((m) => rows[m].startsWith("✓")).sort((a, b) => lat.get()[a] - lat.get()[b]);
-    out.textContent += "\n" + (good.length ? "Working: " + good.length + " model" + (good.length > 1 ? "s" : "") + ". Scans will use these and skip the ✕ ones." : "No model answered. If it says quota, the free limit is used up until tomorrow.");
+    out.textContent += "\n" + (good.length ? "Working: " + good.length + " model" + (good.length > 1 ? "s" : "") + ". Scans will use these and skip the ✕ ones." : "No Gemini model answered. If it says quota, the free limit is used up until tomorrow" + ($("groqKey").value.trim() ? ": scans will use Groq meanwhile." : "."));
+    // Groq backup + eBay server, using what's typed in the form right now
+    const gk = $("groqKey").value.trim(), eu = $("ebayUrl").value.trim().replace(/\/+$/, "");
+    if (gk) {
+      out.textContent += "\nTesting Groq…";
+      const prevG = store.get("groqKey", ""); store.set("groqKey", gk); store.set("groqModels", null);
+      const c = groqCall([{ img }, { text: 'List the objects in this picture. JSON: {"items":[""]}' }], {});
+      const x = await c.done; store.set("groqKey", prevG || gk);
+      const ok = x.r?.ok, t = ok ? "" : x.r ? await x.r.text() : "";
+      out.textContent = out.textContent.replace(/\nTesting Groq…$/, "") + "\n" + (ok ? "✓ Groq backup (" + c.model + ")  " + ((Date.now() - c.t0) / 1000).toFixed(1) + "s"
+        : "✕ Groq  " + (x.r ? x.r.status + " " + googleMsg(t).slice(0, 80) : "no connection (" + (x.err?.message || "blocked") + ")"));
+    }
+    if (eu) {
+      out.textContent += "\nTesting eBay server…";
+      const prevE = store.get("ebayUrl", ""); store.set("ebayUrl", eu); ebayCache.clear();
+      const e = await ebaySearch("vintage wrist watch"); store.set("ebayUrl", prevE); ebayCache.clear();
+      out.textContent = out.textContent.replace(/\nTesting eBay server…$/, "") + "\n" + (e && !e.error ? "✓ eBay server  " + e.count + " watch listings, typical " + money(e.median) : "✕ eBay server  " + (e?.error || "no answer"));
+    }
   } catch (e) { out.textContent = e.message; }
   finally { store.set("key", prevKey || ""); }
 };
@@ -414,6 +476,30 @@ function tick() {
   else itemTick(g, steady, sh);
 }
 
+/* ================= eBay (your own price server, optional) ================= */
+// Real listing prices straight from eBay. Asking prices of items listed now, not sold prices
+// (sold data is a restricted eBay product), so the app shows them next to the sold-price estimate.
+const ebayCache = new Map();
+const ebayOn = () => !!store.get("ebayUrl", "");
+function ebayFetch(path, opts) {
+  return fetch(store.get("ebayUrl", "") + path, opts).then(async (r) => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) throw new Error(j.error || "eBay server " + r.status);
+    return j;
+  }).catch((e) => ({ error: e.message }));
+}
+function ebaySearch(q) {
+  if (!ebayOn() || !q) return Promise.resolve(null);
+  const k = "q:" + q.toLowerCase().trim();
+  if (!ebayCache.has(k)) ebayCache.set(k, ebayFetch("/search?q=" + encodeURIComponent(q.slice(0, 100))));
+  return ebayCache.get(k);
+}
+function ebayImage(img) {
+  if (!ebayOn() || !img) return Promise.resolve(null);
+  return ebayFetch("/image", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ image: img.split(",")[1] }) });
+}
+const ebayLine = (e, what) => e && !e.error && e.count ? what + ": typical " + money(e.median) + " · " + e.count + " listed" + (e.p25 != null && e.p75 != null && e.p25 !== e.p75 ? " (" + money(e.p25) + "–" + Math.round(e.p75).toLocaleString("en-US") + ")" : "") : null;
+
 /* ================= TABLE MODE ================= */
 const tbl = { items: [], ref: null, vw: 0, vh: 0, inflight: false, last: 0, off: { dx: 0, dy: 0 }, stale: true };
 let pendingHint = null;
@@ -498,6 +584,9 @@ function buildTags() {
     const label = it.pick ? "CHECK THIS · " + price : price + (it.ask != null ? " (ask $" + num(it.ask) + ")" : "");
     it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") + ", about " + price, title: it.name || "" });
     it.tagEl.onclick = () => openTagSheet(it, price);
+    if (it.pick && ebayOn()) ebaySearch(it.name || it.short).then((e) => {
+      if (e && !e.error && e.count && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay " + money(e.median);
+    });
     L.append(it.ringEl, it.tagEl);
   }
 }
@@ -526,6 +615,16 @@ async function openTagSheet(it, price) {
   $("tsWhy").textContent = it.why || "";
   $("tagSheet").classList.toggle("pick", !!it.pick);
   $("tagSheet").hidden = false;
+  const E = $("tsEbay"); E.hidden = !ebayOn();
+  if (ebayOn()) {
+    const q = it.name || it.short, mine = sheetHint;
+    E.textContent = "eBay: checking…"; E.href = ebay(q, false);
+    const [byName, byPhoto] = await Promise.all([ebaySearch(q), crop ? ebayImage(crop) : null]);
+    if (sheetHint !== mine) return;
+    const lines = [ebayLine(byName, "eBay now"), ebayLine(byPhoto, "Look-alikes")].filter(Boolean);
+    E.textContent = lines.join(" · ") || (byName?.error ? "eBay: " + byName.error : "eBay: no listings found");
+    if (byName && !byName.error && byName.median != null) mine.ebay = byName;
+  }
 }
 function leaveTable(m) {
   pendingHint = sheetHint; $("tagSheet").hidden = true;
@@ -579,7 +678,7 @@ async function cropBox(dataUrl, box) {
 /* ================= ITEM MODE ================= */
 let item = null;
 function startItem(hint) {
-  item = { id: Date.now(), frames: [], keys: [], info: null, steps: [], orig: null, cond: null, finds: [], flags: [], price: null, sources: [], inflight: false, lastCap: 0, hint };
+  item = { id: Date.now(), frames: [], keys: [], info: null, steps: [], orig: null, cond: null, finds: [], flags: [], price: null, sources: [], inflight: false, lastCap: 0, hint, ebay: hint?.ebay || null };
   $("iName").textContent = hint?.name ? hint.name + "?" : "Hold the item up"; $("iOrigin").textContent = "";
   for (const i of ["cOrig", "cCond", "cRes"]) $(i).textContent = "—";
   $("cAsk").textContent = hint?.ask != null ? money(hint.ask) : "—";
@@ -673,6 +772,7 @@ JSON: {"shows":"part shown","original_pct":0,"condition_pct":0,"findings":[{"par
 
 async function getPrice(name = item.info.name, origin = item.info.origin || "", q = item.info.ebay_query || item.info.name) {
   const id = item.id; item.pricedFor = name;
+  if (ebayOn()) ebaySearch(q).then((e) => { if (item?.id === id && e && !e.error) { item.ebay = e; renderItem(); calc(); } });
   try {
     const { data, sources } = await gem([{ text:
 `Search the web for what this sells for on eBay: "${name}" (${origin}). Search hint: ${q}.
@@ -693,6 +793,7 @@ function renderItem() {
   $("cCond").textContent = item.cond != null ? Math.round(item.cond) + "%" : "—"; $("cCond").style.color = pctColor(item.cond);
   const p = item.price;
   if (p) $("cRes").textContent = range(num(p.low_usd), num(p.high_usd));
+  else if (item.ebay?.count) $("cRes").textContent = range(item.ebay.p25, item.ebay.p75);
   $("countLbl").textContent = item.orig != null ? Math.round(item.orig) + "% original" : "1 match";
   // findings as chips around the reticle
   const F = $("finds"); F.textContent = "";
@@ -715,7 +816,8 @@ function calc() {
   if (!item) return;
   const ask = num($("ask").value), ship = num($("ship").value) || 0, fee = (num($("fee").value) ?? 13.6) / 100;
   $("cAsk").textContent = ask != null ? money(ask) : "—";
-  const p = item.price, sale = p ? (num(p.typical_sold_usd) ?? num(p.low_usd)) : null;
+  // sold estimate first; otherwise ~85% of what it's listed for on eBay now (listings ask more than they sell for)
+  const p = item.price, sale = p ? (num(p.typical_sold_usd) ?? num(p.low_usd)) : item.ebay?.median != null ? item.ebay.median * 0.85 : null;
   if (sale == null) { setVerdict("…"); $("deal").hidden = true; $("dealNote").textContent = "Waiting for prices…"; return; }
   const adj = sale * Math.min(1, (item.cond ?? 80) / 80) * ((item.orig ?? 90) < 60 ? 0.5 : 1);
   const net = adj - (adj + ship) * fee - 0.4 - ship;
@@ -752,6 +854,13 @@ function fillDetails() {
   const L = $("pList"); L.textContent = "";
   (p?.listings || []).forEach((x) => { const u = https(x.url); const a = el(u ? "a" : "div", u ? { href: u, target: "_blank", rel: "noopener" } : {}); a.className = "li";
     a.append(el("span", { text: x.title || "Listing" }), el("span", { cls: "p", text: money(num(x.price_usd)) }), el("small", { text: x.status === "sold" ? "Sold" : x.status === "active" ? "Listed now" : "" })); L.append(a); });
+  const e = item.ebay; $("ebayBox").hidden = !(e && e.count);
+  if (e && e.count) {
+    $("eSum").textContent = ebayLine(e, "Listed now") + ". These are asking prices; things usually sell for less.";
+    const EL = $("eList"); EL.textContent = "";
+    for (const x of e.items || []) { const u = https(x.url); const a = el(u ? "a" : "div", u ? { href: u, target: "_blank", rel: "noopener" } : {}); a.className = "li";
+      a.append(el("span", { text: x.title || "Listing" }), el("span", { cls: "p", text: money(x.price) + (x.ship ? " +" + money(x.ship) + " ship" : "") }), el("small", { text: x.condition || "" })); EL.append(a); }
+  }
   const q = item.info.ebay_query || item.info.name, K = $("pLinks"); K.textContent = "";
   K.append(el("a", { href: ebay(q, true), target: "_blank", rel: "noopener", cls: "o", text: "Sold on eBay" }), el("a", { href: ebay(q, false), target: "_blank", rel: "noopener", text: "Live listings" }));
   const S = $("srcs"); S.textContent = ""; $("srcBox").hidden = !item.sources.length;
@@ -1019,6 +1128,8 @@ function fillVerdict() {
   else if (cls === "real") adv = g != null ? (ask != null ? "If it's real, paying " + money(ask) + " leaves about " + money(net(g) - ask) + " after eBay fees." : "If it's real it resells for about " + money(g) + ". Get the asking price.") : "Looks right. Check the price next.";
   else adv = "Don't pay real-item money yet. Show the missing views below, then tap Get verdict again." + (ask != null && r != null && ask <= r ? " At " + money(ask) + " it's low-risk even if fake." : "");
   $("vAdvice").textContent = adv;
+  const VE = $("vEbay"); VE.hidden = !ebayOn();
+  if (ebayOn()) { VE.textContent = "eBay: checking…"; const nm = a.name; ebaySearch(nm).then((e) => { if (auth === a) VE.textContent = ebayLine(e, "Listed on eBay now") || (e?.error ? "eBay: " + e.error : "eBay: no listings found"); }); }
   const K = $("vLinks"); K.textContent = "";
   K.append(el("a", { href: ebay(a.name, true), target: "_blank", rel: "noopener", cls: "o", text: "Sold on eBay" }));
   const E = $("vEv"); E.textContent = "";

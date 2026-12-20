@@ -18,6 +18,11 @@ A free phone web app for flea markets.
   with confidence, evidence, red flags, and value if real vs. if fake. It's an AI judgment from photos, not
   professional authentication.
 
+- **Real eBay prices (optional):** connect your own free [eBay price server](ebay-worker/README.md) and every gold
+  tag, tag card, item and verdict shows what it's listed for on eBay right now, by name and by photo.
+- **Groq backup (optional):** add a free Groq key in Settings; when Gemini is slow or out of quota, scanning
+  continues on Groq.
+
 ## Cost: $0
 - Hosting: any static HTTPS host, e.g. GitHub Pages (camera access requires HTTPS).
 - AI: a free Gemini API key from https://aistudio.google.com (no card). The free tier has per-minute and

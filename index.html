@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a0d12">
-<meta name="build" content="3.6">
+<meta name="build" content="4.0">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Flea Scout</title>
@@ -12,7 +12,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700;800;900&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=3.6">
+<link rel="stylesheet" href="style.css?v=4.0">
 </head>
 <body>
 
@@ -24,7 +24,7 @@
   <label class="btn ghost">Scan a photo instead<input type="file" id="galIn2" accept="image/*"></label>
   <button class="link" id="openSet">Settings</button>
   <p class="note" id="keyNote"></p>
-  <small class="ver">version 3.6</small>
+  <small class="ver">version 4.0</small>
  </div>
 </section>
 
@@ -56,7 +56,7 @@
  <div class="finds" id="finds"></div>
  <div class="tagSheet" id="tagSheet" hidden>
   <img id="tsImg" alt="">
-  <div class="tsTxt"><b id="tsName"></b><span id="tsVal"></span><small id="tsWhy"></small></div>
+  <div class="tsTxt"><b id="tsName"></b><span id="tsVal"></span><small id="tsWhy"></small><a id="tsEbay" class="ebayLine" target="_blank" rel="noopener" hidden></a></div>
   <button class="icon tsX" id="tsClose" aria-label="Close">✕</button>
   <div class="tsBtns"><button class="btn gold two" id="tsAuth">Inspect<small>real or fake?</small></button><button class="btn ghost two" id="tsItem">Details<small>price &amp; condition</small></button></div>
  </div>
@@ -95,6 +95,7 @@
    <p class="small" id="dealNote"></p>
   </div>
   <div class="box"><h3>What was checked</h3><ul id="dFinds"></ul><ul id="dFlags" class="flags"></ul></div>
+  <div class="box" id="ebayBox" hidden><h3>On eBay right now</h3><p class="small" id="eSum"></p><div id="eList" class="list"></div></div>
   <div class="box"><h3>eBay comps</h3><p class="small" id="pSum"></p><div id="pList" class="list"></div>
    <div class="links" id="pLinks"></div></div>
   <div class="box" id="srcBox" hidden><h3>Sources</h3><div id="srcs" class="list"></div></div>
@@ -110,6 +111,7 @@
   <div class="box"><h3>What it's worth</h3>
    <div class="vals"><div><span>IF REAL</span><b id="vReal">—</b></div><div><span>IF FAKE</span><b id="vFake">—</b></div></div>
    <p class="vAdvice" id="vAdvice"></p>
+   <p class="small" id="vEbay" hidden></p>
    <div class="links" id="vLinks"></div>
   </div>
   <div class="box"><h3>Evidence</h3><ul class="ev" id="vEv"></ul></div>
@@ -137,6 +139,14 @@
    <input type="password" id="apiKey" autocomplete="off" placeholder="Paste your Gemini key">
   </label>
   <p class="small">Free at aistudio.google.com → Get API key. No card needed. Stored only on this phone and sent only to Google. On the free tier Google may use what you send to improve its products.</p>
+  <label>Groq API key (free backup, optional)
+   <input type="password" id="groqKey" autocomplete="off" placeholder="Paste your Groq key">
+  </label>
+  <p class="small">Free at console.groq.com → API Keys. Used only when Gemini is slow or out of its free limit.</p>
+  <label>eBay price server (optional)
+   <input type="url" id="ebayUrl" autocomplete="off" placeholder="https://flea-ebay.yourname.workers.dev">
+  </label>
+  <p class="small">Your own free server for real eBay prices. Setup steps are in the app's GitHub page under ebay-worker.</p>
   <label>Model
    <select id="model"><option value="">Auto (Flash · Pro for verdicts)</option></select>
   </label>
@@ -161,6 +171,6 @@ addEventListener("error", function(e){ __showErr((e.message||"error")+(e.filenam
 addEventListener("unhandledrejection", function(e){ var r=e.reason; __showErr("async: "+(r&&r.message||r)); });
 setTimeout(function(){ if(!window.__appLoaded) __showErr("app.js didn't load. Close the app fully and reopen it."); }, 6000);
 </script>
-<script type="module" src="app.js?v=3.6"></script>
+<script type="module" src="app.js?v=4.0"></script>
 </body>
 </html>

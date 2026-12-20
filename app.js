@@ -36,53 +36,85 @@ async function listModels() {
   return list;
 }
 const ver = (n) => parseFloat((n.match(/gemini-([\d.]+)/) || [])[1] || 0);
-// kind "fast" → newest Flash-Lite (own quota, quicker); "smart" → newest Flash;
-// "best" → newest Pro (only for the real/fake verdict; falls back to Flash when the free tier refuses it)
-async function model(kind) {
+// Models to try, best first. kind "fast" → Flash-Lite first (quicker, own quota); "smart" → Flash;
+// "best" → Pro (real/fake verdict only). Each list continues with the other models, so when Google refuses
+// one (its free quota is used up, or it has no free tier at all) the next one is tried automatically.
+async function candidates(kind) {
   const forced = store.get("model", "");
-  if (forced) return forced;
+  if (forced) return [forced];
   let list = [];
   try { list = await listModels(); } catch (e) { if (e.code === "key") throw e; }
-  const rank = (a, b) => ver(b) - ver(a) || (/preview/.test(a) - /preview/.test(b)) || a.length - b.length;
+  const rank = (a, b) => (/preview/.test(a) - /preview/.test(b)) || ver(b) - ver(a) || a.length - b.length;  // stable before preview
   const lite = list.filter((n) => /lite/.test(n)).sort(rank);
   const full = list.filter((n) => !/lite|-pro/.test(n)).sort(rank);
   const pro = list.filter((n) => /-pro/.test(n)).sort(rank);
-  if (kind === "best" && pro.length && Date.now() - store.get("noPro", 0) > 6 * 36e5) return pro[0];
-  if (kind === "fast" && lite.length) return lite[0];
-  return full[0] || lite[0] || "gemini-2.5-flash";
+  let order = kind === "best" ? [...pro, ...full, ...lite] : kind === "fast" ? [...lite, ...full] : [...full, ...lite];
+  if (!order.length) order = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
+  const cool = store.get("cool", {}), now = Date.now();
+  const ok = order.filter((m) => !(cool[m] > now));
+  return ok.length ? ok : [order.sort((a, b) => (cool[a] || 0) - (cool[b] || 0))[0]];   // all resting → the one that frees up first
 }
-function apiErr(status, body) {
-  const e = new Error(status === 429 ? "Free limit reached for now — slowing down." : status === 400 && /API key/i.test(body) || status === 403 ? "API key not accepted. Check Settings." : "Gemini error " + status);
-  e.code = status === 429 ? "rate" : (status === 403 || /API key/i.test(body)) ? "key" : "api";
+const model = async (kind) => (await candidates(kind))[0];
+function restModel(m, status, body) {
+  // Google says how long to wait ("retryDelay": "37s"); a used-up daily quota or "limit: 0" (no free tier) rests longer.
+  const daily = /PerDay|per day|limit: ?0\b/i.test(body);
+  const sec = num((body.match(/"retryDelay":\s*"([\d.]+)s"/) || [])[1]);
+  const ms = status === 404 ? 864e5 : daily ? 3 * 36e5 : Math.max(20e3, (sec || 30) * 1000);
+  const cool = store.get("cool", {}); cool[m] = Date.now() + ms; store.set("cool", cool);
+  return daily;
+}
+function googleMsg(body) { try { return JSON.parse(body).error?.message || ""; } catch { return ""; } }
+function apiErr(status, body, m) {
+  const g = googleMsg(body).split(/\n|\. For more/)[0].slice(0, 140);
+  const keyBad = status === 403 || (status === 400 && /API key/i.test(body));
+  const e = new Error(status === 429 ? (/PerDay|per day/i.test(body) ? "Today's free Gemini limit is used up on every model. It resets daily." : "Free limit hit on every model. Waiting a bit.")
+    : keyBad ? "API key not accepted. Check Settings." + (g ? " (" + g + ")" : "")
+    : "Gemini error " + status + (m ? " on " + m : "") + (g ? ": " + g : ""));
+  e.code = status === 429 ? "rate" : keyBad ? "key" : "api";
   return e;
 }
 // parts: [{img:dataUrl}|{text}]. Returns {data, sources}
 async function gem(parts, { kind = "smart", search = false, think = false } = {}) {
   if (!key()) { const e = new Error("Add your free Gemini key in Settings."); e.code = "key"; throw e; }
-  const m = await model(kind);
-  const body = {
-    contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
-    generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
-  };
-  // Thinking makes Flash much slower; keep it minimal for quick answers at the stall.
-  const noThink = !think && store.get("think." + m, true);
-  if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
-  if (search) body.tools = [{ google_search: {} }];
-  const r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body) });
-  if (!r.ok) {
+  const tried = new Set();
+  let last = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const m = (await candidates(kind)).find((x) => !tried.has(x));
+    if (!m) break;
+    const body = {
+      contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
+      generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
+    };
+    // Thinking makes Flash much slower; keep it minimal for quick answers at the stall (Pro always thinks).
+    const noThink = !think && !/-pro/.test(m) && store.get("think." + m, true);
+    if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
+    if (search) body.tools = [{ google_search: {} }];
+    let r;
+    try { r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body) }); }
+    catch { const e = new Error("No connection to Google. Check your signal."); e.code = "net"; throw e; }
+    if (r.ok) {
+      const j = await r.json();
+      const c = j.candidates?.[0];
+      const text = (c?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
+      store.set("lastModel", m);
+      if (!text) { last = { status: 200, body: JSON.stringify({ error: { message: "empty answer (" + (c?.finishReason || j.promptFeedback?.blockReason || "no reason") + ")" } }), m }; tried.add(m); continue; }
+      const sources = (c?.groundingMetadata?.groundingChunks || []).map((g) => g.web).filter(Boolean);
+      return { data: parseJson(text), sources };
+    }
     const t = await r.text();
-    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); return gem(parts, { kind, search, think }); }
-    // Pro not available on this key's free tier (or over its small quota) → use Flash with full thinking instead
-    if (kind === "best" && /-pro/.test(m) && !store.get("model", "")) { store.set("noPro", Date.now()); return gem(parts, { kind: "smart", search, think: true }); }
-    if (search && r.status === 400) return gem(parts, { kind, think });  // search tool not available → answer without it
-    if (r.status === 404) { store.set("models2", null); }
-    throw apiErr(r.status, t);
+    last = { status: r.status, body: t, m };
+    if (noThink && r.status === 400 && /think/i.test(t)) { store.set("think." + m, false); attempt--; continue; }
+    if (search && r.status === 400 && /tool|search|ground/i.test(t)) { search = false; attempt--; continue; }  // no search tool → answer without it
+    if (store.get("model", "")) break;                       // user picked one model in Settings: don't switch
+    if (r.status === 429 || r.status === 404 || (r.status >= 500) || (r.status === 400 && !/API key/i.test(t))) {
+      restModel(m, r.status, t); tried.add(m);
+      if (r.status === 404) store.set("models2", null);
+      continue;                                               // try the next model
+    }
+    break;
   }
-  const j = await r.json();
-  const c = j.candidates?.[0];
-  const text = (c?.content?.parts || []).map((p) => p.text || "").join("");
-  const sources = (c?.groundingMetadata?.groundingChunks || []).map((g) => g.web).filter(Boolean);
-  return { data: parseJson(text), sources };
+  if (!last) { const e = new Error("No Gemini model available for this key."); e.code = "api"; throw e; }
+  throw apiErr(last.status, last.body, last.m);
 }
 function parseJson(t) {
   const f = t.match(/```(?:json)?\s*([\s\S]*?)```/);
@@ -106,11 +138,35 @@ async function openSettings() {
 $("setForm").addEventListener("submit", (e) => {
   if (e.submitter?.value !== "save") return;
   const k = $("apiKey").value.trim();
-  if (k !== key()) { store.set("models2", null); store.set("noPro", 0); }
+  if (k !== key()) { store.set("models2", null); store.set("cool", {}); }
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   keyNote();
 });
 $("openSet").onclick = openSettings;
+// Settings → "Test my key": asks Google which models this key can actually use right now.
+$("testKey").onclick = async () => {
+  const k = $("apiKey").value.trim(), out = $("testOut"); out.hidden = false;
+  if (!k) { out.textContent = "Paste your key first."; return; }
+  const prevKey = key(); store.set("key", k); store.set("models2", null); store.set("cool", {});
+  out.textContent = "Checking…";
+  try {
+    const list = await listModels();
+    if (!list.length) { out.textContent = "Key works, but Google lists no Gemini Flash models for it."; return; }
+    const lines = [];
+    for (const m of (await candidates("smart")).slice(0, 4)) {
+      out.textContent = lines.concat("Testing " + m + "…").join("\n");
+      const body = { contents: [{ role: "user", parts: [{ text: 'Reply with {"ok":true}' }] }], generationConfig: { responseMimeType: "application/json" } };
+      if (!/-pro/.test(m)) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
+      const r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": k }, body: JSON.stringify(body) });
+      const t = r.ok ? "" : await r.text();
+      if (!r.ok) restModel(m, r.status, t);
+      lines.push((r.ok ? "✓ " : "✕ ") + m + (r.ok ? "  works" : "  " + r.status + " " + googleMsg(t).split(/\n|\. For more/)[0].slice(0, 90)));
+    }
+    const good = lines.filter((l) => l.startsWith("✓")).length;
+    out.textContent = lines.join("\n") + "\n" + (good ? "Scanning will use the ✓ models." : "No model answered. If it says quota, the free limit is used up until tomorrow.");
+  } catch (e) { out.textContent = e.message; }
+  finally { if (!prevKey) store.set("key", ""); else store.set("key", prevKey); }
+};
 function keyNote() { $("keyNote").textContent = key() ? "" : "First add your free Gemini key in Settings."; }
 keyNote();
 
@@ -207,7 +263,8 @@ function busy(on) { document.querySelector(".dot").classList.toggle("busy", on);
 let coolUntil = 0;
 function handleErr(e) {
   clearInterval(tickIv); $("scanTag").hidden = true;
-  if (e.code === "rate") { coolUntil = Date.now() + 20000; msg("Free limit hit — pausing 20 s", true); }
+  if (e.code === "rate") { coolUntil = Date.now() + 20000; msg(e.message + " Retrying in 20 s.", true); }
+  else if (e.code === "net") { coolUntil = Date.now() + 5000; msg(e.message, true); }
   else msg(e.message || String(e), true);
 }
 

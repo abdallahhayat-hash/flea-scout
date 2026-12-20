@@ -165,3 +165,5 @@ fieldset.q input:focus-visible+span{outline:3px solid var(--mint)}
 @media (orientation:landscape){.tagSheet{left:auto;right:max(10px,env(safe-area-inset-right));bottom:calc(100px + env(safe-area-inset-bottom));width:min(460px,46vw)}.chks{max-height:22vh}}
 .btn.two{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;min-height:56px;font-size:18px;max-width:none}
 .btn.two small{font-size:12px;font-weight:700;opacity:.8}
+.testOut{white-space:pre-wrap;margin:0;padding:10px;border-radius:10px;background:#000;font:12px/1.5 ui-monospace,monospace;color:var(--ink)}
+#testKey{align-self:flex-start}

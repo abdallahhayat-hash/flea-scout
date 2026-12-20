@@ -1,0 +1,19 @@
+# Flea Scout
+
+A free phone web app for flea markets.
+
+- **Table mode:** keep the camera on a stall. Every few seconds the app sends a frame to Google Gemini,
+  which returns each item's position and estimated eBay resale price. Tags are pinned on the live video,
+  follow small camera moves (on-device motion tracking), and the 1–3 best finds light up "CHECK THIS ONE".
+  Tap a tag to inspect that item.
+- **Item mode:** hold one item up and turn it. Each new side is captured automatically; Gemini plans
+  which sides to show (e.g. case back, dial & logo, clasp) and updates originality and condition scores.
+  Resale comes from Gemini with Google Search, and you get BUY / HAGGLE / PASS for the asking price.
+
+## Cost: $0
+- Hosting: any static HTTPS host, e.g. GitHub Pages (camera access requires HTTPS).
+- AI: a free Gemini API key from https://aistudio.google.com (no card). The free tier has per-minute and
+  per-day limits; the app pauses and retries when it hits one. On the free tier Google may use requests
+  to improve its products.
+
+Scores are an AI's judgment from camera frames, not professional authentication.

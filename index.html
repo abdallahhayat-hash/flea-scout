@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Flea Scout</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<section id="start" class="screen">
+ <div class="startIn">
+  <h1>Flea Scout</h1>
+  <p>Point your camera at a table. Items get price tags live and the best finds light up. Pick one up and it inspects it side by side.</p>
+  <button class="btn big" id="openCam">Start scanning</button>
+  <button class="link" id="openSet">Settings</button>
+  <p class="note" id="keyNote"></p>
+ </div>
+</section>
+
+<section id="scanner" class="screen" hidden>
+ <video id="video" playsinline muted autoplay></video>
+ <div id="layer"></div>
+ <div class="hudTop">
+  <div class="pillbar"><i class="dot"></i><b>Flea Scout</b><span id="modeLbl">· Market scan</span><span class="right" id="countLbl"></span></div>
+  <div class="card" id="itemCard" hidden>
+   <div class="t"><h2 id="iName">Identifying…</h2><span id="iOrigin"></span></div>
+   <div class="cols">
+    <div><span>ASKING</span><b id="cAsk">—</b></div>
+    <div><span>ORIGINAL</span><b id="cOrig">—</b></div>
+    <div><span>CONDITION</span><b id="cCond">—</b></div>
+    <div><span>RESALE</span><b id="cRes">—</b></div>
+    <em class="verdict" id="verdict">…</em>
+   </div>
+  </div>
+ </div>
+ <div class="reticle" id="reticle" hidden><i></i><i></i><i></i><i></i></div>
+ <div class="scanTag" id="scanTag" hidden></div>
+ <div class="finds" id="finds"></div>
+ <div class="hudBottom">
+  <div class="msg" id="msg">Hold the table in view</div>
+  <div class="ctrls">
+   <button class="icon" id="closeCam" aria-label="Close">✕</button>
+   <div class="seg" role="tablist">
+    <button id="mTable" class="on" role="tab" aria-selected="true">Table</button>
+    <button id="mItem" role="tab" aria-selected="false">Item</button>
+   </div>
+   <button class="icon" id="moreBtn" aria-label="Item details" hidden>⋯</button>
+   <button class="icon" id="torch" aria-label="Torch" hidden>⚡</button>
+  </div>
+ </div>
+ <div class="deal" id="deal" hidden></div>
+</section>
+
+<section id="details" class="screen sheet" hidden>
+ <header><button class="icon dark" id="backBtn" aria-label="Back to camera">←</button><b>Details</b><span></span></header>
+ <div class="body">
+  <p id="dDesc"></p>
+  <div class="box"><h3>Your deal</h3>
+   <div class="calc">
+    <label>Asking ($)<input type="number" id="ask" inputmode="decimal" min="0" step="0.5"></label>
+    <label>Shipping you pay ($)<input type="number" id="ship" inputmode="decimal" min="0" step="0.5" value="0"></label>
+    <label>eBay fee (%)<input type="number" id="fee" inputmode="decimal" min="0" step="0.1" value="13.6"></label>
+   </div>
+   <p class="small" id="dealNote"></p>
+  </div>
+  <div class="box"><h3>What was checked</h3><ul id="dFinds"></ul><ul id="dFlags" class="flags"></ul></div>
+  <div class="box"><h3>eBay comps</h3><p class="small" id="pSum"></p><div id="pList" class="list"></div>
+   <div class="links" id="pLinks"></div></div>
+  <div class="box" id="srcBox" hidden><h3>Sources</h3><div id="srcs" class="list"></div></div>
+  <p class="small">Scores are an AI's judgment from camera frames, not professional authentication.</p>
+ </div>
+</section>
+
+<dialog id="settings">
+ <form method="dialog" id="setForm">
+  <h2>Settings</h2>
+  <label>Google Gemini API key (free)
+   <input type="password" id="apiKey" autocomplete="off" placeholder="Paste your Gemini key">
+  </label>
+  <p class="small">Free at aistudio.google.com → Get API key. No card needed. Stored only on this phone and sent only to Google. On the free tier Google may use what you send to improve its products.</p>
+  <label>Model
+   <select id="model"><option value="">Auto (newest Flash)</option></select>
+  </label>
+  <label>Table rescan every
+   <select id="every"><option value="3">3 s</option><option value="5" selected>5 s</option><option value="8">8 s</option></select>
+  </label>
+  <p class="small" id="quota"></p>
+  <div class="row"><button class="btn" value="save">Save</button><button class="link" value="cancel" formnovalidate>Cancel</button></div>
+ </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -174,3 +174,6 @@ fieldset.q input:focus-visible+span{outline:3px solid var(--mint)}
 #errBox{position:fixed;left:8px;right:8px;bottom:calc(96px + env(safe-area-inset-bottom));z-index:50;padding:8px 10px;border-radius:10px;background:#3a0b07f2;color:#ffd7d2;font:12px/1.4 ui-monospace,monospace;word-break:break-word}
 .ver{color:var(--mute);font-size:12px}
 .ebayLine{color:var(--cyan);font-size:12px;font-weight:800;text-decoration:none;margin-top:2px}
+details.adv{border:1px solid var(--line);border-radius:12px;padding:8px 12px}
+details.adv summary{cursor:pointer;font-weight:800;color:var(--mute);min-height:32px;display:flex;align-items:center}
+details.adv[open]{display:flex;flex-direction:column;gap:10px}

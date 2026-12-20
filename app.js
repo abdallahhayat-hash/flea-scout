@@ -498,6 +498,23 @@ function ebayImage(img) {
   if (!ebayOn() || !img) return Promise.resolve(null);
   return ebayFetch("/image", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ image: img.split(",")[1] }) });
 }
+// No setup needed: ask Gemini to search Google for eBay sold/listed prices. Cached per name.
+const webCache = new Map();
+function webPrice(name) {
+  if (!name) return Promise.resolve(null);
+  const k = name.toLowerCase().trim();
+  if (!webCache.has(k)) webCache.set(k, gem([{ text:
+`Search the web for what this sells for on eBay: "${name}".
+Prefer recently SOLD eBay listings, then active listings; price guides are fine as support.
+Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active","url":""}]}
+Only include listings you actually found.` }], { search: true }).then(({ data, sources }) => data ? { ...data, sources } : null).catch((e) => { webCache.delete(k); return { error: e.message }; }));
+  return webCache.get(k);
+}
+const webLine = (d) => {
+  if (!d || d.error) return null;
+  const t = num(d.typical_sold_usd), n = (d.listings || []).length, sold = (d.listings || []).filter((x) => x.status === "sold").length;
+  return t == null ? null : "eBay ~" + money(t) + (num(d.low_usd) != null ? " (" + range(num(d.low_usd), num(d.high_usd)) + ")" : "") + (n ? " · " + n + " found" + (sold ? ", " + sold + " sold" : "") : "");
+};
 const ebayLine = (e, what) => e && !e.error && e.count ? what + ": typical " + money(e.median) + " · " + e.count + " listed" + (e.p25 != null && e.p75 != null && e.p25 !== e.p75 ? " (" + money(e.p25) + "–" + Math.round(e.p75).toLocaleString("en-US") + ")" : "") : null;
 
 /* ================= TABLE MODE ================= */
@@ -576,8 +593,9 @@ function partialItems(text, { ref, vw, vh, img, photo }) {
   $("countLbl").textContent = found.length + " items" + (picks ? " · " + picks + " to check" : "");
   diag.items = found.length + " so far";
 }
+let webChecks = 0;
 function buildTags() {
-  const L = $("layer"); L.textContent = "";
+  const L = $("layer"); L.textContent = ""; webChecks = 0;
   for (const it of tbl.items.slice().sort((a, b) => a.pick - b.pick)) {
     it.ringEl = el("div", { cls: "ring" + (it.pick ? " pick" : "") });
     const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
@@ -586,6 +604,11 @@ function buildTags() {
     it.tagEl.onclick = () => openTagSheet(it, price);
     if (it.pick && ebayOn()) ebaySearch(it.name || it.short).then((e) => {
       if (e && !e.error && e.count && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay " + money(e.median);
+    });
+    // no eBay server: check the top gold finds through Google (max 3 per scan, cached by name)
+    else if (it.pick && webChecks++ < 3) webPrice(it.name || it.short).then((d) => {
+      const t = num(d?.typical_sold_usd);
+      if (t != null && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay ~" + money(t);
     });
     L.append(it.ringEl, it.tagEl);
   }
@@ -615,8 +638,18 @@ async function openTagSheet(it, price) {
   $("tsWhy").textContent = it.why || "";
   $("tagSheet").classList.toggle("pick", !!it.pick);
   $("tagSheet").hidden = false;
-  const E = $("tsEbay"); E.hidden = !ebayOn();
-  if (ebayOn()) {
+  const E = $("tsEbay"), q0 = it.name || it.short;
+  E.hidden = false; E.href = ebay(q0, true);                 // tap → eBay's own SOLD listings for this item
+  if (!ebayOn()) {
+    const mine = sheetHint;
+    E.textContent = "Checking eBay prices… · tap for sold listings ↗";
+    const d = await webPrice(q0);
+    if (sheetHint !== mine) return;
+    E.textContent = (webLine(d) || (d?.error ? "Couldn't check eBay now" : "No eBay prices found")) + " · see sold ↗";
+    if (d && !d.error) mine.price = d;
+    return;
+  }
+  {
     const q = it.name || it.short, mine = sheetHint;
     E.textContent = "eBay: checking…"; E.href = ebay(q, false);
     const [byName, byPhoto] = await Promise.all([ebaySearch(q), crop ? ebayImage(crop) : null]);
@@ -690,7 +723,8 @@ function startItem(hint) {
     // Start at once from the table frame; price lookup runs in parallel with identification.
     const g = grayFull(); if (g) item.keys.push(g);
     item.inflight = true; busy(true); item.lastCap = Date.now();
-    if (hint.name) getPrice(hint.name, "", hint.name);
+    if (hint.price && !hint.price.error) { item.price = hint.price; item.sources = hint.price.sources || []; item.pricedFor = hint.name; }
+    else if (hint.name) getPrice(hint.name, "", hint.name);
     identify(hint.crop).catch(handleErr).finally(() => { item.inflight = false; busy(false); });
   }
 }

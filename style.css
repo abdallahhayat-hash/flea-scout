@@ -101,3 +101,7 @@ dialog label{display:flex;flex-direction:column;gap:4px;font-weight:700}
 .pillbar>*{white-space:nowrap}
 #modeLbl{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis}
 .pillbar .right{flex:none}
+#still{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+label.icon.file,label.btn.ghost{position:relative;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;overflow:hidden}
+label.icon.file input,label.btn.ghost input{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:0}
+.btn.ghost{background:transparent;border:2px solid #ffffff55;color:#fff;font-size:16px;min-height:48px;width:100%;max-width:360px}

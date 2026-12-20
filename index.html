@@ -20,6 +20,7 @@
   <h1>Flea Scout</h1>
   <p>Point your camera at a table. Items get price tags live and the best finds light up. Pick one up and it inspects it side by side.</p>
   <button class="btn big" id="openCam">Start scanning</button>
+  <label class="btn ghost">Scan a photo instead<input type="file" id="galIn2" accept="image/*"></label>
   <button class="link" id="openSet">Settings</button>
   <p class="note" id="keyNote"></p>
  </div>
@@ -27,6 +28,7 @@
 
 <section id="scanner" class="screen" hidden>
  <video id="video" playsinline muted autoplay></video>
+ <img id="still" alt="Your photo" hidden>
  <div id="layer"></div>
  <div class="hudTop">
   <div class="pillbar"><i class="dot"></i><b>Flea Scout</b><span id="modeLbl">· Market scan</span><span class="right" id="countLbl"></span></div>
@@ -52,6 +54,7 @@
     <button id="mTable" class="on" role="tab" aria-selected="true">Table</button>
     <button id="mItem" role="tab" aria-selected="false">Item</button>
    </div>
+   <label class="icon file" aria-label="Scan a photo from your library"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg><input type="file" id="galIn" accept="image/*"></label>
    <button class="icon" id="moreBtn" aria-label="Item details" hidden>⋯</button>
    <button class="icon" id="torch" aria-label="Torch" hidden>⚡</button>
   </div>

@@ -151,15 +151,20 @@ function toScreen(x, y) {
   return [(W - vw * s) / 2 + x * s, (H - vh * s) / 2 + y * s];
 }
 
-async function openCamera() {
-  if (!key()) { openSettings(); return; }
+async function startStream() {
+  if (stream) return true;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
-  } catch (e) { $("keyNote").textContent = "Camera blocked (" + (e.name || e.message) + "). Allow camera access for this site."; return; }
+  } catch (e) { $("keyNote").textContent = "Camera blocked (" + (e.name || e.message) + "). Allow camera access for this site."; return false; }
   video.srcObject = stream; await video.play().catch(() => {});
   $("torch").hidden = !stream.getVideoTracks()[0].getCapabilities?.().torch;
-  show("scanner"); setMode("table");
   timer = setInterval(tick, 130);
+  return true;
+}
+async function openCamera() {
+  if (!key()) { openSettings(); return; }
+  if (!(await startStream())) { show("start"); return; }
+  clearStill(); show("scanner"); setMode("table");
 }
 function closeCamera() { clearInterval(timer); timer = null; stream?.getTracks().forEach((t) => t.stop()); stream = null; }
 $("openCam").onclick = openCamera;
@@ -174,6 +179,7 @@ function setMode(m) {
   $("mTable").setAttribute("aria-selected", m === "table"); $("mItem").setAttribute("aria-selected", m === "item");
   $("modeLbl").textContent = m === "table" ? "· Market scan" : "· Item inspect";
   $("layer").hidden = m !== "table";
+  $("still").hidden = m !== "table" || !tbl.still;
   $("reticle").hidden = $("itemCard").hidden = m !== "item";
   $("moreBtn").hidden = m !== "item" || !item?.info;
   $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true;
@@ -181,7 +187,7 @@ function setMode(m) {
   else startItem(pendingHint);
   pendingHint = null;
 }
-$("mTable").onclick = () => setMode("table");
+$("mTable").onclick = () => { if (tbl.still) { clearStill(); startStream(); } setMode("table"); };
 $("mItem").onclick = () => setMode("item");
 function msg(t, err) { $("msg").textContent = t; $("msg").style.color = err ? "var(--red)" : ""; }
 function busy(on) { document.querySelector(".dot").classList.toggle("busy", on); }
@@ -212,6 +218,7 @@ const tbl = { items: [], ref: null, vw: 0, vh: 0, inflight: false, last: 0, off:
 let pendingHint = null;
 
 function tableTick(g, steady) {
+  if (tbl.still) return;                       // scanning an uploaded photo: no live rescans
   if (tbl.ref) {
     const s = shift(tbl.ref, g);
     const lost = s.edge || s.err > 40;
@@ -227,9 +234,9 @@ function tableTick(g, steady) {
   else if (!tbl.inflight && !tbl.items.length && !steady) msg("Hold still for a second…");
 }
 
-async function scanTable(g) {
-  tbl.inflight = true; busy(true); msg(tbl.items.length ? "Updating…" : "Scanning the table…");
-  const ref = g, vw = video.videoWidth, vh = video.videoHeight, img = frameJpeg(1280);
+async function scanTable(g, photo) {
+  tbl.inflight = true; busy(true); msg(photo ? "Scanning your photo…" : tbl.items.length ? "Updating…" : "Scanning the table…");
+  const ref = photo ? null : g, vw = photo ? photo.w : video.videoWidth, vh = photo ? photo.h : video.videoHeight, img = photo ? photo.img : frameJpeg(1280);
   tbl.pendingImg = img;
   try {
     const { data } = await gem([{ img }, { text:
@@ -241,14 +248,14 @@ JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"
     const items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
     // Gold "CHECK THIS" = estimated resale at or above the threshold (default $500)
     for (const i of items) { i.val = num(i.value) ?? (num(i.low) != null && num(i.high) != null ? (num(i.low) + num(i.high)) / 2 : num(i.low)); i.pick = i.val != null && i.val >= gold; }
-    if (mode !== "table") return;
+    if (mode !== "table" || (photo ? tbl.still !== photo : tbl.still)) return;
     Object.assign(tbl, { items, ref, vw, vh, img: tbl.pendingImg, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
     $("layer").classList.remove("stale");
     buildTags(); placeTags();
     const picks = items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
     $("countLbl").textContent = items.length + " items" + (picks.length ? " · " + picks.length + " to check" : "");
     const top = picks[0];
-    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any tag to inspect it" : "No items found — move closer");
+    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any tag to inspect it" : photo ? "No items found in this photo" : "No items found — move closer");
   } catch (e) { handleErr(e); }
   finally { tbl.inflight = false; busy(false); }
 }
@@ -262,23 +269,55 @@ function buildTags() {
     it.tagEl.onclick = async () => {
       const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
       pendingHint = { name: it.name, ask: num(it.ask), low: num(it.low), high: num(it.high), crop };
+      if (tbl.still) { $("still").hidden = true; startStream(); }
       setMode("item");
     };
     L.append(it.ringEl, it.tagEl);
   }
 }
 function placeTags() {
-  const { vw, vh, off } = tbl; if (!vw) return;
+  const { vw, vh } = tbl; if (!vw) return;
+  const off = tbl.still ? { dx: 0, dy: 0 } : tbl.off, map = tbl.still ? stillToScreen : toScreen;
   const kx = vw / GW, ky = vh / GH;
   for (const it of tbl.items) {
     const [y1, x1, y2, x2] = it.box_2d.map(Number);
-    const [ax, ay] = toScreen(x1 / 1000 * vw + off.dx * kx, y1 / 1000 * vh + off.dy * ky);
-    const [bx, by] = toScreen(x2 / 1000 * vw + off.dx * kx, y2 / 1000 * vh + off.dy * ky);
+    const [ax, ay] = map(x1 / 1000 * vw + off.dx * kx, y1 / 1000 * vh + off.dy * ky);
+    const [bx, by] = map(x2 / 1000 * vw + off.dx * kx, y2 / 1000 * vh + off.dy * ky);
     Object.assign(it.ringEl.style, { left: ax + "px", top: ay + "px", width: Math.max(8, bx - ax) + "px", height: Math.max(8, by - ay) + "px" });
     Object.assign(it.tagEl.style, { left: (ax + bx) / 2 + "px", top: ay - 3 + "px" });
   }
 }
 addEventListener("resize", placeTags);
+
+/* ---- uploaded photo: same tags on a still picture ---- */
+function stillToScreen(x, y) {
+  const im = $("still"), W = im.clientWidth, H = im.clientHeight, s = Math.min(W / tbl.vw, H / tbl.vh);
+  return [(W - tbl.vw * s) / 2 + x * s, (H - tbl.vh * s) / 2 + y * s];
+}
+function clearStill() {
+  if (!tbl.still) return;
+  tbl.still = null; $("still").hidden = true; $("still").removeAttribute("src");
+  tbl.items = []; tbl.ref = null; tbl.vw = 0; $("layer").textContent = ""; $("countLbl").textContent = "";
+}
+async function loadPhoto(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: "from-image" }).catch(() => createImageBitmap(file));
+  const k = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas"); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return { img: c.toDataURL("image/jpeg", 0.85), w: c.width, h: c.height };
+}
+async function scanPhoto(file) {
+  if (!key()) { openSettings(); return; }
+  let photo;
+  try { photo = await loadPhoto(file); } catch { $("keyNote").textContent = "Couldn't open that photo."; return; }
+  show("scanner");
+  if (mode !== "table") setMode("table");
+  clearStill();
+  tbl.still = photo; tbl.items = []; $("layer").textContent = ""; $("layer").classList.remove("stale");
+  const im = $("still"); im.src = photo.img; im.hidden = false; await im.decode().catch(() => {});
+  scanTable(null, photo);
+}
+for (const id of ["galIn", "galIn2"]) $(id).addEventListener("change", (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) scanPhoto(f); });
 async function cropBox(dataUrl, box) {
   const im = new Image(); im.src = dataUrl; await im.decode();
   let [y1, x1, y2, x2] = box.map((v) => Number(v) / 1000);

@@ -20,6 +20,7 @@ const store = {
 
 /* ================= Gemini ================= */
 const API = "https://generativelanguage.googleapis.com/v1beta";
+const diag = { model: "", status: "", t0: 0, items: null };
 const key = () => store.get("key", "");
 
 async function listModels() {
@@ -90,8 +91,21 @@ async function gem(parts, { kind = "smart", search = false, think = false } = {}
     if (noThink) body.generationConfig.thinkingConfig = ver(m) >= 3 ? { thinkingLevel: "low" } : { thinkingBudget: 0 };
     if (search) body.tools = [{ google_search: {} }];
     let r;
-    try { r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body) }); }
-    catch { const e = new Error("No connection to Google. Check your signal."); e.code = "net"; throw e; }
+    const ctl = new AbortController(), limit = /-pro/.test(m) || think ? 120e3 : search ? 60e3 : 40e3;
+    const timer = setTimeout(() => ctl.abort(), limit);
+    diag.model = m; diag.status = "waiting"; diag.t0 = Date.now();
+    try { r = await fetch(`${API}/models/${m}:generateContent`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body), signal: ctl.signal }); }
+    catch (err) {
+      clearTimeout(timer);
+      if (ctl.signal.aborted) {             // Google didn't answer in time → rest this model, try the next
+        diag.status = "timeout"; last = { status: 408, body: JSON.stringify({ error: { message: "no answer in " + limit / 1000 + " s" } }), m };
+        if (!store.get("model", "")) { const cool = store.get("cool", {}); cool[m] = Date.now() + 10 * 60e3; store.set("cool", cool); }
+        tried.add(m); continue;
+      }
+      diag.status = "offline"; const e = new Error("No connection to Google. Check your signal."); e.code = "net"; throw e;
+    }
+    clearTimeout(timer);
+    diag.status = r.status + " in " + ((Date.now() - diag.t0) / 1000).toFixed(1) + "s";
     if (r.ok) {
       const j = await r.json();
       const c = j.candidates?.[0];
@@ -206,12 +220,28 @@ function frameJpeg(maxEdge = 1024, crop) {
   c.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, c.width, c.height);
   return c.toDataURL("image/jpeg", 0.82);
 }
-// map a point in video pixels to screen pixels (video is object-fit: cover)
-function toScreen(x, y) {
-  const W = video.clientWidth, H = video.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
+// The video is sized by hand to cover the screen (iPhone Safari doesn't always honour object-fit on a
+// camera stream, e.g. after the stream changes resolution), and tags use the same math.
+const scr = $("scanner");
+function coverBox() {
+  const W = scr.clientWidth, H = scr.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
   const s = Math.max(W / vw, H / vh);
-  return [(W - vw * s) / 2 + x * s, (H - vh * s) / 2 + y * s];
+  return { s, x: (W - vw * s) / 2, y: (H - vh * s) / 2, w: vw * s, h: vh * s };
 }
+let fitKey = "";
+function fitVideo() {
+  if (!video.videoWidth) return;
+  const k = [scr.clientWidth, scr.clientHeight, video.videoWidth, video.videoHeight].join();
+  if (k === fitKey) return;
+  fitKey = k;
+  const b = coverBox();
+  Object.assign(video.style, { left: b.x + "px", top: b.y + "px", width: b.w + "px", height: b.h + "px" });
+  placeTags?.();
+}
+video.addEventListener("loadedmetadata", fitVideo);
+video.addEventListener("resize", fitVideo);
+addEventListener("resize", () => { fitKey = ""; fitVideo(); });
+function toScreen(x, y) { const b = coverBox(); return [b.x + x * b.s, b.y + y * b.s]; }
 
 async function startStream() {
   if (stream) return true;
@@ -269,6 +299,7 @@ function handleErr(e) {
 }
 
 function tick() {
+  fitVideo();
   const g = grayFull(); if (!g) return;
   const motion = prev ? mad(g, prev) : 99; prev = g;
   const sh = sharp(g);
@@ -308,6 +339,8 @@ async function scanTable(g, photo) {
   tbl.inflight = true; busy(true); msg(photo ? "Scanning your photo…" : tbl.items.length ? "Updating…" : "Scanning the table…");
   const ref = photo ? null : g, vw = photo ? photo.w : video.videoWidth, vh = photo ? photo.h : video.videoHeight, img = photo ? photo.img : frameJpeg(1280);
   tbl.pendingImg = img;
+  const t0 = Date.now(), base = $("msg").textContent.replace(/…$/, "");
+  const iv = setInterval(() => { if (tbl.inflight && mode === "table") msg(base + "… " + Math.round((Date.now() - t0) / 1000) + "s"); }, 1000);
   try {
     const { data } = await gem([{ img }, { text:
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
@@ -316,6 +349,7 @@ Also give "value": your single best estimate of its eBay resale in USD, and for 
 JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }], { kind: "smart" });
     const gold = store.get("gold", 500);
     const items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
+    diag.items = data ? items.length + "/" + (data.items || []).length + " items" : "unreadable answer";
     // Gold "CHECK THIS" = estimated resale at or above the threshold (default $500)
     for (const i of items) { i.val = num(i.value) ?? (num(i.low) != null && num(i.high) != null ? (num(i.low) + num(i.high)) / 2 : num(i.low)); i.pick = i.val != null && i.val >= gold; }
     if (mode !== "table" || (photo ? tbl.still !== photo : tbl.still)) return;
@@ -327,7 +361,7 @@ JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"
     const top = picks[0];
     msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any tag to inspect it" : photo ? "No items found in this photo" : "No items found — move closer");
   } catch (e) { handleErr(e); }
-  finally { tbl.inflight = false; busy(false); }
+  finally { clearInterval(iv); tbl.inflight = false; busy(false); }
 }
 function buildTags() {
   const L = $("layer"); L.textContent = "";
@@ -873,3 +907,15 @@ function fillVerdict() {
 }
 $("vBack").onclick = $("vMore").onclick = () => { show("scanner"); setMode("auth", true); };
 $("vDone").onclick = () => { show("scanner"); setMode("table"); };
+
+/* ---- diagnostics: tap the top bar ---- */
+document.querySelector(".pillbar").addEventListener("click", () => {
+  const d = $("diag"); d.hidden = !d.hidden;
+  if (d.hidden) return;
+  const upd = () => { if (d.hidden) return;
+    d.textContent = "Model " + (diag.model || "—") + " · " + (diag.status === "waiting" ? "waiting " + Math.round((Date.now() - diag.t0) / 1000) + "s" : diag.status || "no call yet")
+      + (diag.items ? " · " + diag.items : "") + " · camera " + video.videoWidth + "×" + video.videoHeight + " · screen " + scr.clientWidth + "×" + scr.clientHeight
+      + " · v" + document.querySelector('meta[name="build"]')?.content;
+    setTimeout(upd, 1000); };
+  upd();
+});

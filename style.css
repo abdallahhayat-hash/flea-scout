@@ -167,3 +167,7 @@ fieldset.q input:focus-visible+span{outline:3px solid var(--mint)}
 .btn.two small{font-size:12px;font-weight:700;opacity:.8}
 .testOut{white-space:pre-wrap;margin:0;padding:10px;border-radius:10px;background:#000;font:12px/1.5 ui-monospace,monospace;color:var(--ink)}
 #testKey{align-self:flex-start}
+/* the video is positioned by app.js (fitVideo) instead of object-fit */
+#video{inset:auto;left:0;top:0;object-fit:fill}
+.pillbar{cursor:pointer}
+.diag{padding:6px 12px;border-radius:12px;background:#000c;font:11px/1.4 ui-monospace,monospace;color:var(--ink);word-break:break-word}

@@ -438,7 +438,7 @@ function setMode(m, keep) {
   $("tagSheet").hidden = true;
   $("moreBtn").hidden = m !== "item" || !item?.info;
   $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true; clearInterval(tickIv);
-  if (m === "table") { $("countLbl").textContent = tbl.items.length ? tbl.items.length + " items" : ""; msg(tbl.items.length ? "Tap a tag to inspect it" : "Hold the table in view"); }
+  if (m === "table") { $("countLbl").textContent = tbl.items.length ? tbl.items.length + " items" : ""; msg(tbl.items.length ? "Tap any item or tag to see it" : "Hold the table in view"); }
   else if (m === "auth") { if (keep && auth) renderAuth(); else startAuth(pendingHint); }
   else startItem(pendingHint);
   pendingHint = null;
@@ -523,6 +523,7 @@ let pendingHint = null;
 
 function tableTick(g, steady) {
   if (tbl.still) return;                       // scanning an uploaded photo: no live rescans
+  if (!$("tagSheet").hidden) return;           // a card is open: keep the tags still under your finger
   if (tbl.ref) {
     const s = shift(tbl.ref, g);
     const lost = s.edge || s.err > 40;
@@ -569,7 +570,7 @@ JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"
     const picks = items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
     $("countLbl").textContent = items.length + " items" + (picks.length ? " · " + picks.length + " to check" : "");
     const top = picks[0];
-    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any tag to inspect it" : photo ? "No items found in this photo" : "No items found — move closer");
+    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any item or tag to see it" : photo ? "No items found in this photo" : "No items found — move closer");
   } catch (e) { handleErr(e); }
   finally { clearInterval(iv); tbl.inflight = false; busy(false); }
 }
@@ -601,7 +602,7 @@ function buildTags() {
     const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
     const label = it.pick ? "CHECK THIS · " + price : price + (it.ask != null ? " (ask $" + num(it.ask) + ")" : "");
     it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") + ", about " + price, title: it.name || "" });
-    it.tagEl.onclick = () => openTagSheet(it, price);
+    it.tagEl._it = it; it.price = price;
     if (it.pick && ebayOn()) ebaySearch(it.name || it.short).then((e) => {
       if (e && !e.error && e.count && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay " + money(e.median);
     });
@@ -621,18 +622,39 @@ function placeTags() {
     const [y1, x1, y2, x2] = it.box_2d.map(Number);
     const [ax, ay] = map(x1 / 1000 * vw + off.dx * kx, y1 / 1000 * vh + off.dy * ky);
     const [bx, by] = map(x2 / 1000 * vw + off.dx * kx, y2 / 1000 * vh + off.dy * ky);
+    it.rect = [ax, ay, bx, by];
     Object.assign(it.ringEl.style, { left: ax + "px", top: ay + "px", width: Math.max(8, bx - ax) + "px", height: Math.max(8, by - ay) + "px" });
     Object.assign(it.tagEl.style, { left: (ax + bx) / 2 + "px", top: ay - 3 + "px" });
   }
 }
 addEventListener("resize", placeTags);
 
+/* ---- tap a tag or anywhere inside an item's box → its card ---- */
+scr.addEventListener("pointerdown", (e) => {
+  if (mode !== "table" || !$("scanner").contains(e.target)) return;
+  const tag = e.target.closest?.(".tagx");
+  let it = tag?._it;
+  if (!it) {
+    if (e.target.closest(".hudTop,.hudBottom,.tagSheet,button,label,a,input,dialog")) return;
+    if ($("layer").classList.contains("stale")) return;
+    const r = scr.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    const hits = tbl.items.filter((i) => i.rect && x >= i.rect[0] && x <= i.rect[2] && y >= i.rect[1] && y <= i.rect[3]);
+    it = hits.sort((a, b) => (a.rect[2] - a.rect[0]) * (a.rect[3] - a.rect[1]) - (b.rect[2] - b.rect[0]) * (b.rect[3] - b.rect[1]))[0];
+    if (!it) { if (!$("tagSheet").hidden) $("tagSheet").hidden = true; return; }    // tap on empty space closes the card
+  }
+  e.preventDefault();
+  for (const i of tbl.items) i.ringEl?.classList.toggle("sel", i === it);
+  openTagSheet(it, it.price || money(it.val));
+});
+
 /* ---- tap a tag → sheet: Inspect (real or fake) or Price & condition ---- */
 let sheetHint = null;
 async function openTagSheet(it, price) {
-  const crop = await cropBox(tbl.img, it.box_2d).catch(() => null);
-  sheetHint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop };
-  $("tsImg").hidden = !crop; if (crop) $("tsImg").src = crop;
+  navigator.vibrate?.(15);
+  const hint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop: null };
+  sheetHint = hint;
+  $("tsImg").hidden = true;
+  hint.cropP = cropBox(tbl.img, it.box_2d).catch(() => null).then((c) => { hint.crop = c; if (sheetHint === hint && c) { $("tsImg").src = c; $("tsImg").hidden = false; } return c; });
   $("tsName").textContent = it.name || it.short || "Item";
   $("tsVal").textContent = "Worth ~" + price + (num(it.ask) != null ? " · asking " + money(num(it.ask)) : "");
   $("tsWhy").textContent = it.why || "";
@@ -652,21 +674,22 @@ async function openTagSheet(it, price) {
   {
     const q = it.name || it.short, mine = sheetHint;
     E.textContent = "eBay: checking…"; E.href = ebay(q, false);
-    const [byName, byPhoto] = await Promise.all([ebaySearch(q), crop ? ebayImage(crop) : null]);
+    const [byName, byPhoto] = await Promise.all([ebaySearch(q), mine.cropP.then((c) => c ? ebayImage(c) : null)]);
     if (sheetHint !== mine) return;
     const lines = [ebayLine(byName, "eBay now"), ebayLine(byPhoto, "Look-alikes")].filter(Boolean);
     E.textContent = lines.join(" · ") || (byName?.error ? "eBay: " + byName.error : "eBay: no listings found");
     if (byName && !byName.error && byName.median != null) mine.ebay = byName;
   }
 }
-function leaveTable(m) {
+async function leaveTable(m) {
+  if (sheetHint?.cropP) await sheetHint.cropP;              // the item photo is needed to identify it right away
   pendingHint = sheetHint; $("tagSheet").hidden = true;
   if (tbl.still) { $("still").hidden = true; startStream(); }
   setMode(m);
 }
 $("tsAuth").onclick = () => leaveTable("auth");
 $("tsItem").onclick = () => leaveTable("item");
-$("tsClose").onclick = () => { $("tagSheet").hidden = true; };
+$("tsClose").onclick = () => { $("tagSheet").hidden = true; for (const i of tbl.items) i.ringEl?.classList.remove("sel"); };
 
 /* ---- uploaded photo: same tags on a still picture ---- */
 function stillToScreen(x, y) {

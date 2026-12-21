@@ -177,3 +177,5 @@ fieldset.q input:focus-visible+span{outline:3px solid var(--mint)}
 details.adv{border:1px solid var(--line);border-radius:12px;padding:8px 12px}
 details.adv summary{cursor:pointer;font-weight:800;color:var(--mute);min-height:32px;display:flex;align-items:center}
 details.adv[open]{display:flex;flex-direction:column;gap:10px}
+.ring.sel{border:2.5px solid var(--cyan);box-shadow:0 0 0 3px #5fd8ff33,0 0 18px #5fd8ff88}
+.tagx{touch-action:manipulation;padding:5px 10px}

@@ -23,9 +23,9 @@ button{font:inherit;cursor:pointer}
 #scanner{background:#000;overflow:hidden}
 #video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 #layer{position:absolute;inset:0;pointer-events:none;transition:opacity .25s}
-#layer.stale{opacity:0}
-.tagx{position:absolute;transform:translate(-50%,-100%);pointer-events:auto;white-space:nowrap;background:#0b1118d9;color:#fff;border:1px solid #ffffff60;font-size:12px;font-weight:800;padding:2px 7px;border-radius:999px;transition:left .12s linear,top .12s linear}
-.ring{position:absolute;border:1.5px solid #ffffff70;border-radius:10px;transition:all .12s linear}
+#layer.lost .tagx,#layer.lost .ring{opacity:.35}
+.tagx{position:absolute;left:0;top:0;pointer-events:auto;white-space:nowrap;background:#0b1118d9;color:#fff;border:1px solid #ffffff60;font-size:12px;font-weight:800;padding:2px 7px;border-radius:999px;transition:left .12s linear,top .12s linear}
+.ring{position:absolute;border:1.5px solid #ffffff70;border-radius:10px;transition:left .12s linear,top .12s linear,width .12s linear,height .12s linear,opacity .25s}
 .ring.pick{border:2.5px solid var(--yel);box-shadow:0 0 0 3px #ffd23d33,0 0 22px #ffd23d99}
 .tagx.pick{background:var(--yel);color:#111;border-color:var(--yel);font-size:13px;padding:4px 10px}
 .hudTop{position:absolute;top:max(10px,env(safe-area-inset-top));left:10px;right:10px;display:grid;gap:8px}
@@ -179,3 +179,4 @@ details.adv summary{cursor:pointer;font-weight:800;color:var(--mute);min-height:
 details.adv[open]{display:flex;flex-direction:column;gap:10px}
 .ring.sel{border:2.5px solid var(--cyan);box-shadow:0 0 0 3px #5fd8ff33,0 0 18px #5fd8ff88}
 .tagx{touch-action:manipulation;padding:5px 10px}
+.tagx.pick,.ring.pick{z-index:2}.ring.sel{z-index:3}.tagx{transition:left .12s linear,top .12s linear,opacity .25s}

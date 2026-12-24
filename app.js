@@ -135,12 +135,22 @@ function groqCall(parts, { search }) {
 
 // onText(textSoFar): stream the answer so the caller can show results as they arrive.
 // hedge: if the first model hasn't started answering after this many ms, ask the next model too; first answer wins.
-async function gem(parts, { kind = "smart", search = false, think = false, onText = null, hedge = 0, quick = false } = {}) {
+// Every request gets a hard deadline, so nothing in the app can wait forever.
+function gem(parts, opts = {}) {
+  const st = { dead: false, ctls: [] };
+  const ms = opts.think || opts.kind === "best" ? 170e3 : opts.search ? 100e3 : 80e3;
+  let to;
+  return Promise.race([
+    gemRun(parts, opts, st).then((x) => { backoff = 0; errText = ""; return x; }),
+    new Promise((_, rej) => { to = setTimeout(() => { st.dead = true; st.ctls.forEach((c) => c.abort()); rej(Object.assign(new Error("Google took too long to answer."), { code: "net" })); }, ms); }),
+  ]).finally(() => clearTimeout(to));
+}
+async function gemRun(parts, { kind = "smart", search = false, think = false, onText = null, hedge = 0, quick = false } = {}, st = { ctls: [] }) {
   if (!key()) { const e = new Error("Add your free Gemini key in Settings."); e.code = "key"; throw e; }
   const tried = new Set();
   let last = null;
   const call = (m) => {
-    if (m === "groq") return groqCall(parts, { search, think });
+    if (m === "groq") { const g = groqCall(parts, { search, think }); st.ctls.push(g.ctl); return g; }
     const body = {
       contents: [{ role: "user", parts: parts.map((p) => p.img ? { inline_data: { mime_type: "image/jpeg", data: p.img.split(",")[1] } } : { text: p.text }) }],
       generationConfig: search ? { temperature: 0.2 } : { temperature: 0.2, responseMimeType: "application/json" },
@@ -150,12 +160,13 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
     if (search) body.tools = [{ google_search: {} }];
     const ctl = new AbortController(), t0 = Date.now();
     const url = onText ? `${API}/models/${m}:streamGenerateContent?alt=sse` : `${API}/models/${m}:generateContent`;
-    const c = { m, ctl, t0, thinkSet: !!tc, res: undefined };
+    const c = { m, ctl, t0, thinkSet: !!tc, res: undefined }; st.ctls.push(ctl);
     c.done = fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key() }, body: JSON.stringify(body), signal: ctl.signal })
       .then((r) => ({ r }), (err) => ({ err })).then((x) => (c.res = x));
     return c;
   };
   for (let attempt = 0; attempt < 6; attempt++) {
+    if (st.dead) throw new Error("stopped");
     const cands = (await candidates(kind)).filter((x) => !tried.has(x));
     if (!cands.length) break;
     const limit = /-pro/.test(cands[0]) || think ? 120e3 : search ? 60e3 : 40e3;
@@ -229,7 +240,7 @@ async function gem(parts, { kind = "smart", search = false, think = false, onTex
             text += (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
             fin = cand?.finishReason || j.promptFeedback?.blockReason || fin;
           }
-          try { onText(text); } catch {}
+          if (!st.dead) try { onText(text); } catch {}
         }
       } catch { /* stalled: use what we have */ }
       clearTimeout(idle);
@@ -274,6 +285,7 @@ $("setForm").addEventListener("submit", (e) => {
   store.set("key", k); store.set("model", $("model").value); store.set("every", +$("every").value); store.set("gold", +$("gold").value);
   const gk = $("groqKey").value.trim(); if (gk !== store.get("groqKey", "")) { store.set("groqModels", null); const cool = store.get("cool", {}); delete cool.groq; store.set("cool", cool); }
   store.set("groqKey", gk); store.set("ebayUrl", $("ebayUrl").value.trim().replace(/\/+$/, ""));
+  coolUntil = 0; backoff = 0; errText = "";
   keyNote();
 });
 $("openSet").onclick = openSettings;
@@ -402,26 +414,51 @@ video.addEventListener("resize", fitVideo);
 addEventListener("resize", () => { fitKey = ""; fitVideo(); });
 function toScreen(x, y) { const b = coverBox(); return [b.x + x * b.s, b.y + y * b.s]; }
 
-async function startStream() {
-  if (stream) return true;
+let starting = null, wake = null, resumeCam = false;
+function startStream() { return (starting ||= doStart().finally(() => { starting = null; })); }
+async function doStart() {
+  if (stream && stream.getVideoTracks()[0]?.readyState === "live") {
+    if (video.paused) await video.play().catch(() => {});
+    if (!timer) timer = setInterval(tick, 130);
+    return true;
+  }
+  stream?.getTracks().forEach((t) => t.stop()); stream = null;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
   } catch (e) { $("keyNote").textContent = "Camera blocked (" + (e.name || e.message) + "). Allow camera access for this site."; return false; }
+  const tr = stream.getVideoTracks()[0];
+  // iOS can stop the camera on its own (a call, another app using it): start it again
+  tr.addEventListener("ended", () => {
+    if (stream?.getVideoTracks()[0] !== tr) return;
+    clearInterval(timer); timer = null; stream = null;
+    if (!document.hidden && !$("scanner").hidden) startStream().then((ok) => ok || camLost());
+  });
   video.srcObject = stream; await video.play().catch(() => {});
-  $("torch").hidden = !stream.getVideoTracks()[0].getCapabilities?.().torch;
-  timer = setInterval(tick, 130);
+  $("torch").hidden = !tr.getCapabilities?.().torch;
+  clearInterval(timer); timer = setInterval(tick, 130);
+  fitKey = ""; keepAwake();
   return true;
+}
+// keep the screen on while scanning (a locked screen would stop the camera)
+async function keepAwake() { try { if ("wakeLock" in navigator && !wake && !document.hidden) { wake = await navigator.wakeLock.request("screen"); wake.addEventListener("release", () => { wake = null; }); } } catch {} }
+function camLost() {
+  msg("Camera stopped. Tap the screen to turn it back on.", true);
+  scr.addEventListener("pointerdown", () => startStream().then((ok) => ok ? msg("Camera back on") : camLost()), { once: true });
 }
 async function openCamera() {
   if (!key()) { openSettings(); return; }
   if (!(await startStream())) { show("start"); return; }
-  clearStill(); show("scanner"); setMode("table");
+  clearStill(); resetTable(); show("scanner"); setMode("table");
 }
-function closeCamera() { clearInterval(timer); timer = null; stream?.getTracks().forEach((t) => t.stop()); stream = null; }
+function closeCamera() { clearInterval(timer); timer = null; stream?.getTracks().forEach((t) => t.stop()); stream = null; wake?.release().catch(() => {}); wake = null; resumeCam = false; }
 $("openCam").onclick = openCamera;
 $("closeCam").onclick = () => { closeCamera(); show("start"); };
 $("torch").onclick = async () => { const t = stream?.getVideoTracks()[0]; if (t) try { await t.applyConstraints({ advanced: [{ torch: !t.getSettings().torch }] }); } catch {} };
-document.addEventListener("visibilitychange", () => { if (document.hidden && timer) { closeCamera(); show("start"); } });
+// Leaving the app (e.g. opening eBay) pauses the camera; coming back picks up right where you were.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { if (stream) { clearInterval(timer); timer = null; stream.getTracks().forEach((t) => t.stop()); stream = null; resumeCam = true; } }
+  else if (resumeCam) { resumeCam = false; startStream().then((ok) => { if (!ok) camLost(); }); }
+});
 
 let mode = "table";
 // keep = return to an inspection in progress instead of starting a new one
@@ -438,7 +475,7 @@ function setMode(m, keep) {
   $("tagSheet").hidden = true;
   $("moreBtn").hidden = m !== "item" || !item?.info;
   $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true; clearInterval(tickIv);
-  if (m === "table") { $("countLbl").textContent = tbl.items.length ? tbl.items.length + " items" : ""; msg(tbl.items.length ? "Tap any item or tag to see it" : "Hold the table in view"); }
+  if (m === "table") { selIt = null; for (const i of tbl.items) i.ringEl.classList.remove("sel"); countLine(); fitKey = ""; placeTags(); msg(tbl.items.length ? "Tap any item or tag to see it" : "Hold the table in view"); }
   else if (m === "auth") { if (keep && auth) renderAuth(); else startAuth(pendingHint); }
   else startItem(pendingHint);
   pendingHint = null;
@@ -449,18 +486,31 @@ $("mAuth").onclick = () => { if (mode === "auth") return; pendingHint = mode ===
 function msg(t, err) { $("msg").textContent = t; $("msg").style.color = err ? "var(--red)" : ""; }
 function busy(on) { document.querySelector(".dot").classList.toggle("busy", on); }
 
-let coolUntil = 0;
+// After an error: wait 4 s, then 8, 16… up to 60 s before calling Google again (any success resets it).
+// A bad key stops calls until Settings are saved.
+let coolUntil = 0, backoff = 0, errText = "", errKey = false;
+const canCall = () => Date.now() > coolUntil && navigator.onLine !== false;
 function handleErr(e) {
-  diag.err = (e && e.message) || String(e);
+  const m = (e && e.message) || String(e);
+  diag.err = m;
   try { clearInterval(tickIv); } catch {}
   $("scanTag").hidden = true;
-  if ($("diag").hidden) showDiag();
-  if (e.code === "rate") { coolUntil = Date.now() + 20000; msg(e.message + " Retrying in 20 s.", true); }
-  else if (e.code === "net") { coolUntil = Date.now() + 5000; msg(e.message, true); }
-  else msg(e.message || String(e), true);
+  const hasTags = mode === "table" && tbl.items.length > 0;
+  if ($("diag").hidden && !hasTags) showDiag(true);     // tags on screen: don't cover them, details stay one tap away
+  errText = m.replace(/\s*Waiting a bit\.?$/, ""); errKey = e?.code === "key";
+  if (errKey) { coolUntil = Date.now() + 864e5; msg(m, true); return; }
+  backoff = Math.min(60e3, backoff ? backoff * 2 : 4e3);
+  const wait = e?.code === "rate" ? Math.max(20e3, backoff) : backoff;
+  coolUntil = Date.now() + wait;
+  if (hasTags) msg("Couldn't refresh just now" + (e?.code === "rate" ? " (free limit)" : e?.code === "net" ? " (connection)" : "") + ". Your tags are still good. Retrying in " + Math.round(wait / 1000) + " s. Tap the top bar for details.");
+  else msg(m.replace(/\s*Waiting a bit\.?$/, "") + " Trying again in " + Math.round(wait / 1000) + " s.", true);
 }
+addEventListener("online", () => { coolUntil = 0; backoff = 0; });
 
+let calmN = 0, kick = false;
 function tick() {
+  if ($("scanner").hidden || document.hidden) return;        // details / verdict page open: no background captures
+  if (video.paused && stream && !kick) { kick = true; video.play().catch(() => {}).finally(() => { kick = false; }); }
   fitVideo();
   const g = grayFull(); if (!g) return;
   const motion = prev ? mad(g, prev) : 99; prev = g;
@@ -471,7 +521,8 @@ function tick() {
   const med = mHist.slice().sort((a, b) => a - b)[mHist.length >> 1];
   const steady = sh > 5 && motion <= Math.max(6, med * 0.85) && sh >= 0.85 * Math.max(...sHist);
   still = steady ? still + 1 : 0;
-  if (mode === "table") tableTick(g, steady);
+  calmN = motion <= 5 ? calmN + 1 : 0;
+  if (mode === "table") tableTick(g, steady, calmN);
   else if (mode === "auth") authTick(g, steady, sh);
   else itemTick(g, steady, sh);
 }
@@ -518,113 +569,226 @@ const webLine = (d) => {
 const ebayLine = (e, what) => e && !e.error && e.count ? what + ": typical " + money(e.median) + " · " + e.count + " listed" + (e.p25 != null && e.p75 != null && e.p25 !== e.p75 ? " (" + money(e.p25) + "–" + Math.round(e.p75).toLocaleString("en-US") + ")" : "") : null;
 
 /* ================= TABLE MODE ================= */
-const tbl = { items: [], ref: null, vw: 0, vh: 0, inflight: false, last: 0, off: { dx: 0, dy: 0 }, stale: true };
-let pendingHint = null;
+// Every item lives in "world" coordinates: video pixels relative to where the camera pointed when tracking
+// started. The camera's offset (tbl.cam) is tracked on the phone frame by frame, so tags stay pinned while
+// you pan, and items from earlier scans come back when you pan back. Rescans MERGE into what's on screen
+// (same item → same tag, updated in place) instead of wiping it, so nothing blinks.
+const tbl = { items: [], key: null, keyCam: { x: 0, y: 0 }, cam: { x: 0, y: 0 }, lastCam: { x: 0, y: 0 }, lost: false, vw: 0, vh: 0, inflight: false, last: 0, scanId: 0, still: null };
+let pendingHint = null, selIt = null, tagSeq = 0;
 
-function tableTick(g, steady) {
-  if (tbl.still) return;                       // scanning an uploaded photo: no live rescans
-  if (!$("tagSheet").hidden) return;           // a card is open: keep the tags still under your finger
-  if (tbl.ref) {
-    const s = shift(tbl.ref, g);
+function resetTable() {
+  tbl.scanId++; tbl.inflight = false; busy(false);
+  Object.assign(tbl, { items: [], key: null, keyCam: { x: 0, y: 0 }, cam: { x: 0, y: 0 }, lastCam: { x: 0, y: 0 }, lost: false, vw: 0, vh: 0, last: 0 });
+  selIt = null; $("layer").textContent = ""; $("layer").classList.remove("lost"); $("countLbl").textContent = "";
+}
+
+function tableTick(g, steady, calm) {
+  if (tbl.still) return;                       // showing an uploaded photo: no live tracking or rescans
+  const vw = video.videoWidth, vh = video.videoHeight, kx = vw / GW, ky = vh / GH;
+  if (tbl.vw && (vw !== tbl.vw || vh !== tbl.vh)) resetTable();     // camera switched resolution or rotated
+  if (tbl.key) {
+    const s = shift(tbl.key, g);
     const lost = s.edge || s.err > 40;
-    window.__err = s.err;
-    if (!lost) { tbl.off = s; placeTags(); }
-    tbl.stale = lost || Math.hypot(s.dx, s.dy) > 9;
-    $("layer").classList.toggle("stale", tbl.stale);
-    if (tbl.stale && !tbl.inflight) msg("Hold steady to rescan");
+    tbl.err = s.err; tbl.lostN = lost ? (tbl.lostN || 0) + 1 : 0;
+    if (!lost) {
+      tbl.cam = { x: tbl.keyCam.x + s.dx * kx, y: tbl.keyCam.y + s.dy * ky };
+      // re-anchor on the current frame after a bigger move or when the match gets weaker (light, blur),
+      // so long pans keep tracking
+      if (Math.abs(s.dx) > 6 || Math.abs(s.dy) > 6 || s.err > 16) { tbl.key = g; tbl.keyCam = { ...tbl.cam }; }
+      placeTags();
+    }
+    if (lost !== tbl.lost) { tbl.lost = lost; $("layer").classList.toggle("lost", lost); }
   }
-  const every = store.get("every", 5) * 1000;
-  const due = !tbl.ref || tbl.stale || (Date.now() - tbl.last > every && Math.hypot(tbl.off.dx, tbl.off.dy) > 3);
-  if (steady && due && !tbl.inflight && Date.now() > coolUntil) scanTable(g);
-  else if (!tbl.inflight && !tbl.items.length && !steady) msg("Hold still for a second…");
+  if (!$("tagSheet").hidden || tbl.inflight) return;     // a card is open, or a scan is running
+  if (!canCall()) {
+    if (navigator.onLine === false) msg("You're offline. Tags stay; scanning resumes when you're back online.", true);
+    else if (!tbl.items.length && errText) msg(errText + (errKey ? "" : " Trying again in " + Math.ceil((coolUntil - Date.now()) / 1000) + " s."), true);
+    return;
+  }
+  const moved = Math.hypot((tbl.cam.x - tbl.lastCam.x) / kx, (tbl.cam.y - tbl.lastCam.y) / ky);   // grid cells ≈ 1% of the view
+  const since = Date.now() - tbl.last, every = store.get("every", 5) * 1000;
+  const due = !tbl.last || (tbl.lost && since > 2000) || (!tbl.items.length && since > every)
+    || (moved > 14 && since > 2500) || (moved > 6 && since > every);
+  const ready = steady || calm > 18;           // low-contrast scenes never look "sharp": calm for ~2 s is enough
+  if (due && ready) scanTable(g);
+  else if (!tbl.items.length && !ready) msg("Hold still for a second…");
+  else if (tbl.lost && !ready) msg("Hold steady to rescan");
+}
+
+// box_2d → clean [ymin,xmin,ymax,xmax] in 0-1000, or null (also accepts 0-1 boxes and swapped corners)
+function cleanBox(b) {
+  if (!Array.isArray(b) || b.length !== 4) return null;
+  let v = b.map(Number); if (v.some((x) => !isFinite(x))) return null;
+  if (v.every((x) => x >= 0 && x <= 1.5)) v = v.map((x) => x * 1000);
+  v = v.map((x) => Math.min(1000, Math.max(0, x)));
+  const [y1, y2] = v[0] <= v[2] ? [v[0], v[2]] : [v[2], v[0]], [x1, x2] = v[1] <= v[3] ? [v[1], v[3]] : [v[3], v[1]];
+  return x2 - x1 < 6 || y2 - y1 < 6 ? null : [y1, x1, y2, x2];
+}
+const iou = (a, b) => {
+  const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (w <= 0 || h <= 0) return 0;
+  const i = w * h; return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i);
+};
+// every complete item object in a (possibly half-written) JSON answer
+function extractItems(text) {
+  const out = [];
+  for (const m of text.matchAll(/\{[^{}]*"box_2d"\s*:\s*\[[^\]]*\][^{}]*\}/g)) { try { out.push(JSON.parse(m[0])); } catch {} }
+  return out;
 }
 
 async function scanTable(g, photo) {
-  tbl.inflight = true; busy(true); msg(photo ? "Scanning your photo…" : tbl.items.length ? "Updating…" : "Scanning the table…");
-  const ref = photo ? null : g, vw = photo ? photo.w : video.videoWidth, vh = photo ? photo.h : video.videoHeight, img = photo ? photo.img : frameJpeg(1280);
-  tbl.pendingImg = img;
-  streamed = [];
+  const id = ++tbl.scanId, first = !tbl.items.length;
+  tbl.inflight = true; tbl.last = Date.now(); busy(true);
+  const vw = photo ? photo.w : video.videoWidth, vh = photo ? photo.h : video.videoHeight;
+  const scan = { id, g, vw, vh, photo, img: photo ? photo.img : frameJpeg(1280), cam: photo ? { x: 0, y: 0 } : { ...tbl.cam },
+    fresh: !!photo || tbl.lost || !tbl.key, map: [], started: false, checks: 0 };
+  if (first || photo) msg(photo ? "Scanning your photo…" : "Scanning the table…");
+  else $("countLbl").textContent = tbl.items.length + " items · updating";       // quiet refresh: tags stay put
   const t0 = Date.now(), base = $("msg").textContent.replace(/…$/, "");
   const iv = setInterval(() => {
-    if (!(tbl.inflight && mode === "table")) return;
+    if (tbl.scanId !== id || mode !== "table") return;
     const sec = Math.round((Date.now() - t0) / 1000);
-    msg(base + "… " + sec + "s");
-    if (sec >= 8 && $("diag").hidden) showDiag();      // slow → show what's going on without needing a tap
+    if ((first || photo) && !tbl.items.length) msg(base + "… " + sec + "s");
+    if (sec >= 10 && $("diag").hidden && !tbl.items.length) showDiag(true);  // slow first scan → show what's going on without needing a tap
   }, 1000);
+  const live = () => tbl.scanId === id && mode === "table" && (photo ? tbl.still === photo : !tbl.still);
   try {
-    const { data } = await gem([{ img }, { text:
+    const { data } = await gem([{ img: scan.img }, { text:
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
-Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null), and a 0-100 flip score (value vs typical flea-market price, brand/era cues, desirability).
+Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. List each object ONCE. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null).
 Also give "value": your single best estimate of its eBay resale in USD, and for anything worth $100+ a one-line "why" (brand, model, era cues). Be realistic: most items are worth little, but do not undervalue recognizable brands (e.g. Rolex/Tudor/Omega watches, Apple laptops, designer bags).
-JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }], { kind: "smart", hedge: 6000, quick: true, onText: (t) => partialItems(t, { ref, vw, vh, img, photo }) });
-    const gold = store.get("gold", 500);
-    let items = (data?.items || []).filter((i) => Array.isArray(i.box_2d) && i.box_2d.length === 4);
-    if (!items.length && streamed.length) items = streamed;     // answer cut off: keep the items that did arrive
-    diag.items = data ? items.length + "/" + (data.items || []).length + " items" : "unreadable answer";
-    // Gold "CHECK THIS" = estimated resale at or above the threshold (default $500)
-    for (const i of items) { i.val = num(i.value) ?? (num(i.low) != null && num(i.high) != null ? (num(i.low) + num(i.high)) / 2 : num(i.low)); i.pick = i.val != null && i.val >= gold; }
-    if (mode !== "table" || (photo ? tbl.still !== photo : tbl.still)) return;
-    Object.assign(tbl, { items, ref, vw, vh, img: tbl.pendingImg, last: Date.now(), off: { dx: 0, dy: 0 }, stale: false });
-    $("layer").classList.remove("stale");
-    buildTags(); placeTags();
-    const picks = items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
-    $("countLbl").textContent = items.length + " items" + (picks.length ? " · " + picks.length + " to check" : "");
+JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }],
+      { kind: "smart", hedge: 6000, quick: true, onText: (t) => { if (live()) mergeItems(scan, extractItems(t), false); } });
+    if (!live()) return;
+    const list = Array.isArray(data?.items) ? data.items : null;
+    mergeItems(scan, list || [], true, !list);
+    diag.items = list ? tbl.items.length + " on screen, " + list.length + " in this scan" : "unreadable answer";
+    if (diagAuto) $("diag").hidden = true;
+    const picks = tbl.items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
+    countLine();
     const top = picks[0];
-    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : items.length ? "Tap any item or tag to see it" : photo ? "No items found in this photo" : "No items found — move closer");
-  } catch (e) { handleErr(e); }
-  finally { clearInterval(iv); tbl.inflight = false; busy(false); }
+    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : tbl.items.length ? "Tap any item or tag to see it" : photo ? "No items found in this photo" : "No items found — move closer");
+  } catch (e) { if (tbl.scanId === id) { countLine(); handleErr(e); } }
+  finally { clearInterval(iv); if (tbl.scanId === id) { tbl.inflight = false; busy(false); } }
 }
-// Pull every complete item object out of a half-written JSON answer and tag it right away.
-let streamed = [];
-function partialItems(text, { ref, vw, vh, img, photo }) {
-  if (mode !== "table" || (photo ? tbl.still !== photo : tbl.still)) return;
-  const found = [];
-  for (const m of text.matchAll(/\{[^{}]*"box_2d"\s*:\s*\[[^\]]*\][^{}]*\}/g)) {
-    try { const i = JSON.parse(m[0]); if (Array.isArray(i.box_2d) && i.box_2d.length === 4) found.push(i); } catch {}
-  }
-  if (found.length <= streamed.length) return;
+function countLine() {
+  const n = tbl.items.length, p = tbl.items.filter((i) => i.pick).length;
+  $("countLbl").textContent = n ? n + " items" + (p ? " · " + p + " to check" : "") : "";
+}
+
+// Merge one scan's items into what's on screen. Called again and again while the answer streams in
+// (the k-th item of the answer always maps to the same tag), and once more at the end (final=true).
+function mergeItems(scan, raws, final, broken) {
   const gold = store.get("gold", 500);
-  for (const i of found) { i.val = num(i.value) ?? (num(i.low) != null && num(i.high) != null ? (num(i.low) + num(i.high)) / 2 : num(i.low)); i.pick = i.val != null && i.val >= gold; }
-  streamed = found;
-  // first items of a fresh scan replace the old tags; the camera offset is measured from this scan's frame
-  Object.assign(tbl, { items: found, ref, vw, vh, img, off: { dx: 0, dy: 0 }, stale: false });
-  $("layer").classList.remove("stale");
-  buildTags(); placeTags();
-  const picks = found.filter((i) => i.pick).length;
-  $("countLbl").textContent = found.length + " items" + (picks ? " · " + picks + " to check" : "");
-  diag.items = found.length + " so far";
-}
-let webChecks = 0;
-function buildTags() {
-  const L = $("layer"); L.textContent = ""; webChecks = 0;
-  for (const it of tbl.items.slice().sort((a, b) => a.pick - b.pick)) {
-    it.ringEl = el("div", { cls: "ring" + (it.pick ? " pick" : "") });
-    const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
-    const label = it.pick ? "CHECK THIS · " + price : price + (it.ask != null ? " (ask $" + num(it.ask) + ")" : "");
-    it.tagEl = el("button", { cls: "tagx" + (it.pick ? " pick" : ""), text: label, "aria-label": "Inspect " + (it.name || "item") + ", about " + price, title: it.name || "" });
-    it.tagEl._it = it; it.price = price;
-    if (it.pick && ebayOn()) ebaySearch(it.name || it.short).then((e) => {
-      if (e && !e.error && e.count && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay " + money(e.median);
-    });
-    // no eBay server: check the top gold finds through Google (max 3 per scan, cached by name)
-    else if (it.pick && webChecks++ < 3) webPrice(it.name || it.short).then((d) => {
-      const t = num(d?.typical_sold_usd);
-      if (t != null && it.tagEl?.isConnected) it.tagEl.textContent = label + " · eBay ~" + money(t);
-    });
-    L.append(it.ringEl, it.tagEl);
+  const fresh = [];
+  for (const r of raws) {
+    const box = cleanBox(r?.box_2d); if (!box) { fresh.push(null); continue; }
+    const val = num(r.value) ?? (num(r.low) != null && num(r.high) != null ? (num(r.low) + num(r.high)) / 2 : num(r.low));
+    fresh.push({ ...r, box_2d: box, val, pick: val != null && val >= gold });
   }
+  if (!scan.started && fresh.some(Boolean)) {
+    scan.started = true;
+    if (scan.fresh) {                                      // lost tracking / new photo: start over from this frame
+      for (const it of tbl.items) { it.ringEl.remove(); it.tagEl.remove(); }
+      tbl.items = []; selIt = null;
+      Object.assign(tbl, { key: scan.g, keyCam: { x: 0, y: 0 }, cam: { x: 0, y: 0 }, lost: false });
+      scan.cam = { x: 0, y: 0 }; $("layer").classList.remove("lost");
+    }
+    tbl.vw = scan.vw; tbl.vh = scan.vh;
+  }
+  if (!scan.started) return;
+  const claimed = new Set(scan.map.filter(Boolean));
+  fresh.forEach((n, i) => {
+    if (!n) return;
+    const w = [n.box_2d[1] / 1000 * scan.vw - scan.cam.x, n.box_2d[0] / 1000 * scan.vh - scan.cam.y, n.box_2d[3] / 1000 * scan.vw - scan.cam.x, n.box_2d[2] / 1000 * scan.vh - scan.cam.y];
+    let it = scan.map[i];
+    if (!it) {
+      // same object as one already on screen? (overlapping box, or loosely overlapping with the same name)
+      let best = null, bs = 0;
+      for (const o of tbl.items) {
+        const s = iou(o.w, w), same = String(o.short || "").toLowerCase() === String(n.short || "").toLowerCase();
+        // already matched in this answer → only a true duplicate (same name, or practically the same box)
+        const score = claimed.has(o) ? ((same && s > 0.5) || s > 0.92 ? s : 0) : s > 0.3 || (same && s > 0.08) ? s + (same ? 0.3 : 0) : 0;
+        if (score > bs) { bs = score; best = o; }
+      }
+      if (best && claimed.has(best)) { scan.map[i] = best; return; }      // a duplicate in this same answer
+      it = best;
+      if (!it) { it = { seq: ++tagSeq, ringEl: el("div", { cls: "ring" }), tagEl: el("button", { cls: "tagx" }) }; it.tagEl._it = it; $("layer").append(it.ringEl, it.tagEl); tbl.items.push(it); }
+      scan.map[i] = it; claimed.add(it);
+    }
+    if (it.name !== n.name) { it.ebayTxt = ""; it.asked = null; }
+    Object.assign(it, n, { w, img: scan.img, scan: scan.id });
+    setTag(it, scan);
+  });
+  if (final && !broken && claimed.size) {
+    // old tags inside this view that the new scan didn't find again → gone; ones outside the view stay
+    tbl.items = tbl.items.filter((o) => {
+      if (claimed.has(o)) return true;
+      const cx = (o.w[0] + o.w[2]) / 2 + scan.cam.x, cy = (o.w[1] + o.w[3]) / 2 + scan.cam.y;
+      const inView = cx > scan.vw * 0.04 && cx < scan.vw * 0.96 && cy > scan.vh * 0.04 && cy < scan.vh * 0.96;
+      if (inView || tbl.items.length > 60) { o.ringEl.remove(); o.tagEl.remove(); if (o === selIt) selIt = null; return false; }
+      return true;
+    });
+  }
+  if (final) tbl.lastCam = { ...scan.cam };
+  placeTags(); countLine();
+  diag.items = tbl.items.length + (final ? " items" : " so far");
+}
+function tagText(it) {
+  const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
+  it.price = price;
+  return (it.pick ? "CHECK THIS · " + price : price + (num(it.ask) != null ? " (ask $" + num(it.ask) + ")" : "")) + (it.ebayTxt || "");
+}
+function setTag(it, scan) {
+  const t = tagText(it);
+  if (it.tagEl.textContent !== t) { it.tagEl.textContent = t; it._w = 0; }
+  it.tagEl.className = "tagx" + (it.pick ? " pick" : "");
+  it.ringEl.className = "ring" + (it.pick ? " pick" : "") + (it === selIt ? " sel" : "");
+  it.tagEl.setAttribute("aria-label", "Open " + (it.name || "item") + ", about " + it.price);
+  it.tagEl.title = it.name || "";
+  // gold finds: check real eBay prices (own eBay server, else a Google search) — max 3 new checks per scan, cached by name
+  const q = it.name || it.short;
+  if (!it.pick || !q || it.asked === q || (scan && scan.checks >= 3)) return;
+  it.asked = q; if (scan) scan.checks++;
+  const done = (txt) => { if (it.asked === q && txt && it.tagEl.isConnected) { it.ebayTxt = txt; setTag(it); placeTags(); } };
+  if (ebayOn()) ebaySearch(q).then((e) => done(e && !e.error && e.count ? " · eBay " + money(e.median) : ""));
+  else webPrice(q).then((d) => { const t = num(d?.typical_sold_usd); done(t != null ? " · eBay ~" + money(t) : ""); });
 }
 function placeTags() {
-  const { vw, vh } = tbl; if (!vw) return;
-  const off = tbl.still ? { dx: 0, dy: 0 } : tbl.off, map = tbl.still ? stillToScreen : toScreen;
-  const kx = vw / GW, ky = vh / GH;
+  if (!tbl.vw || !tbl.items.length || $("layer").hidden) return;
+  const W = scr.clientWidth, H = scr.clientHeight, sr = scr.getBoundingClientRect();
+  const topLim = Math.max(4, document.querySelector(".hudTop").getBoundingClientRect().bottom - sr.top + 6);   // below the bar (and diagnostics, if open)
+  const botLim = Math.min(H - 4, document.querySelector(".hudBottom").getBoundingClientRect().top - sr.top - 4);
+  const map = tbl.still ? stillToScreen : toScreen, cx = tbl.still ? 0 : tbl.cam.x, cy = tbl.still ? 0 : tbl.cam.y;
+  const vis = [];
   for (const it of tbl.items) {
-    const [y1, x1, y2, x2] = it.box_2d.map(Number);
-    const [ax, ay] = map(x1 / 1000 * vw + off.dx * kx, y1 / 1000 * vh + off.dy * ky);
-    const [bx, by] = map(x2 / 1000 * vw + off.dx * kx, y2 / 1000 * vh + off.dy * ky);
-    it.rect = [ax, ay, bx, by];
-    Object.assign(it.ringEl.style, { left: ax + "px", top: ay + "px", width: Math.max(8, bx - ax) + "px", height: Math.max(8, by - ay) + "px" });
-    Object.assign(it.tagEl.style, { left: (ax + bx) / 2 + "px", top: ay - 3 + "px" });
+    const [ax, ay] = map(it.w[0] + cx, it.w[1] + cy), [bx, by] = map(it.w[2] + cx, it.w[3] + cy);
+    const on = bx > 8 && ax < W - 8 && by > 8 && ay < H - 8;
+    it.ringEl.hidden = it.tagEl.hidden = !on;
+    it.rect = on ? [ax, ay, bx, by] : null;
+    if (!on) continue;
+    const s = it.ringEl.style;
+    s.left = ax + "px"; s.top = ay + "px"; s.width = Math.max(8, bx - ax) + "px"; s.height = Math.max(8, by - ay) + "px";
+    vis.push(it);
+  }
+  for (const it of vis) if (!it._w) { it._w = it.tagEl.offsetWidth; it._h = it.tagEl.offsetHeight; }
+  // gold tags first, then oldest first (a fixed order, so tags never swap places from frame to frame);
+  // a tag that would cover another slides below it, and stays on screen
+  vis.sort((a, b) => b.pick - a.pick || a.seq - b.seq);
+  const placed = [];
+  for (const it of vis) {
+    const w = it._w || 60, h = it._h || 24, [ax, ay, bx] = it.rect;
+    const x = Math.min(Math.max(4, (ax + bx) / 2 - w / 2), W - 4 - w);
+    let y = ay - 4 - h;
+    if (y < topLim) y = Math.max(topLim, ay + 4);        // no room above the box: just inside its top edge
+    for (let k = 0; k < 8; k++) {
+      const hit = placed.find((p) => x < p[2] + 2 && x + w > p[0] - 2 && y < p[3] + 2 && y + h > p[1] - 2);
+      if (!hit) break;
+      y = hit[3] + 3;
+    }
+    y = Math.max(topLim, Math.min(y, botLim - h));
+    placed.push([x, y, x + w, y + h]);
+    it.tagEl.style.left = x + "px"; it.tagEl.style.top = y + "px";
   }
 }
 addEventListener("resize", placeTags);
@@ -636,16 +800,27 @@ scr.addEventListener("pointerdown", (e) => {
   let it = tag?._it;
   if (!it) {
     if (e.target.closest(".hudTop,.hudBottom,.tagSheet,button,label,a,input,dialog")) return;
-    if ($("layer").classList.contains("stale")) return;
     const r = scr.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-    const hits = tbl.items.filter((i) => i.rect && x >= i.rect[0] && x <= i.rect[2] && y >= i.rect[1] && y <= i.rect[3]);
-    it = hits.sort((a, b) => (a.rect[2] - a.rect[0]) * (a.rect[3] - a.rect[1]) - (b.rect[2] - b.rect[0]) * (b.rect[3] - b.rect[1]))[0];
-    if (!it) { if (!$("tagSheet").hidden) $("tagSheet").hidden = true; return; }    // tap on empty space closes the card
+    // a finger landing just next to a (moving) tag still counts as that tag
+    let near = 14;
+    for (const i of tbl.items) {
+      if (i.tagEl.hidden) continue;
+      const b = i.tagEl.getBoundingClientRect();
+      const d = Math.hypot(Math.max(b.left - e.clientX, 0, e.clientX - b.right), Math.max(b.top - e.clientY, 0, e.clientY - b.bottom));
+      if (d < near) { near = d; it = i; }
+    }
+    if (!it) {     // otherwise: the smallest item box containing the point
+      const hits = tbl.items.filter((i) => i.rect && x >= i.rect[0] && x <= i.rect[2] && y >= i.rect[1] && y <= i.rect[3]);
+      it = hits.sort((a, b) => (a.rect[2] - a.rect[0]) * (a.rect[3] - a.rect[1]) - (b.rect[2] - b.rect[0]) * (b.rect[3] - b.rect[1]))[0];
+    }
+    if (!it) { if (!$("tagSheet").hidden) closeSheet(); return; }    // tap on empty space closes the card
   }
   e.preventDefault();
-  for (const i of tbl.items) i.ringEl?.classList.toggle("sel", i === it);
+  selIt = it;
+  for (const i of tbl.items) i.ringEl.classList.toggle("sel", i === it);
   openTagSheet(it, it.price || money(it.val));
 });
+function closeSheet() { $("tagSheet").hidden = true; sheetHint = null; selIt = null; for (const i of tbl.items) i.ringEl.classList.remove("sel"); }
 
 /* ---- tap a tag → sheet: Inspect (real or fake) or Price & condition ---- */
 let sheetHint = null;
@@ -654,7 +829,7 @@ async function openTagSheet(it, price) {
   const hint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop: null };
   sheetHint = hint;
   $("tsImg").hidden = true;
-  hint.cropP = cropBox(tbl.img, it.box_2d).catch(() => null).then((c) => { hint.crop = c; if (sheetHint === hint && c) { $("tsImg").src = c; $("tsImg").hidden = false; } return c; });
+  hint.cropP = cropBox(it.img, it.box_2d).catch(() => null).then((c) => { hint.crop = c; if (sheetHint === hint && c) { $("tsImg").src = c; $("tsImg").hidden = false; } return c; });
   $("tsName").textContent = it.name || it.short || "Item";
   $("tsVal").textContent = "Worth ~" + price + (num(it.ask) != null ? " · asking " + money(num(it.ask)) : "");
   $("tsWhy").textContent = it.why || "";
@@ -666,9 +841,9 @@ async function openTagSheet(it, price) {
     const mine = sheetHint;
     E.textContent = "Checking eBay prices… · tap for sold listings ↗";
     const d = await webPrice(q0);
+    if (d && !d.error) mine.price = d;            // kept even if the card closed meanwhile: Details reuses it
     if (sheetHint !== mine) return;
     E.textContent = (webLine(d) || (d?.error ? "Couldn't check eBay now" : "No eBay prices found")) + " · see sold ↗";
-    if (d && !d.error) mine.price = d;
     return;
   }
   {
@@ -683,13 +858,13 @@ async function openTagSheet(it, price) {
 }
 async function leaveTable(m) {
   if (sheetHint?.cropP) await sheetHint.cropP;              // the item photo is needed to identify it right away
-  pendingHint = sheetHint; $("tagSheet").hidden = true;
+  pendingHint = sheetHint; closeSheet();
   if (tbl.still) { $("still").hidden = true; startStream(); }
   setMode(m);
 }
 $("tsAuth").onclick = () => leaveTable("auth");
 $("tsItem").onclick = () => leaveTable("item");
-$("tsClose").onclick = () => { $("tagSheet").hidden = true; for (const i of tbl.items) i.ringEl?.classList.remove("sel"); };
+$("tsClose").onclick = closeSheet;
 
 /* ---- uploaded photo: same tags on a still picture ---- */
 function stillToScreen(x, y) {
@@ -699,7 +874,7 @@ function stillToScreen(x, y) {
 function clearStill() {
   if (!tbl.still) return;
   tbl.still = null; $("still").hidden = true; $("still").removeAttribute("src");
-  tbl.items = []; tbl.ref = null; tbl.vw = 0; $("layer").textContent = ""; $("countLbl").textContent = "";
+  resetTable();
 }
 async function loadPhoto(file) {
   const bmp = await createImageBitmap(file, { imageOrientation: "from-image" }).catch(() => createImageBitmap(file));
@@ -715,7 +890,7 @@ async function scanPhoto(file) {
   show("scanner");
   if (mode !== "table") setMode("table");
   clearStill();
-  tbl.still = photo; tbl.items = []; $("layer").textContent = ""; $("layer").classList.remove("stale");
+  resetTable(); tbl.still = photo;
   const im = $("still"); im.src = photo.img; im.hidden = false; await im.decode().catch(() => {});
   scanTable(null, photo);
 }
@@ -746,14 +921,20 @@ function startItem(hint) {
     // Start at once from the table frame; price lookup runs in parallel with identification.
     const g = grayFull(); if (g) item.keys.push(g);
     item.inflight = true; busy(true); item.lastCap = Date.now();
-    if (hint.price && !hint.price.error) { item.price = hint.price; item.sources = hint.price.sources || []; item.pricedFor = hint.name; }
+    const useP = (d) => { item.price = d; item.sources = d.sources || []; item.pricedFor = hint.name; };
+    const pending = hint.name && webCache.get(hint.name.toLowerCase().trim());
+    if (hint.price && !hint.price.error) useP(hint.price);
+    else if (pending) {                          // the card's price check is still on its way: wait for it, don't ask twice
+      const id = item.id; item.pricedFor = hint.name;
+      pending.then((d) => { if (item?.id !== id || item.price) return; if (d && !d.error) { useP(d); renderItem(); } else getPrice(hint.name, "", hint.name); });
+    }
     else if (hint.name) getPrice(hint.name, "", hint.name);
     identify(hint.crop).catch(handleErr).finally(() => { item.inflight = false; busy(false); });
   }
 }
 function itemTick(g, steady, sh) {
   $("reticle").classList.toggle("steady", steady);
-  if (!item || item.inflight || Date.now() < coolUntil) return;
+  if (!item || item.inflight || !canCall()) return;
   const total = item.steps.length ? item.steps.length + 1 : 1;
   if (item.frames.length >= Math.max(total, 1) && item.info) return;
   if (sh <= 5) { msg("Too blurry or dark — move closer"); return; }
@@ -951,7 +1132,7 @@ function startAuth(hint) {
 function authTick(g, steady, sh) {
   $("reticle").classList.toggle("steady", steady);
   const a = auth;
-  if (!a || a.burst || a.judging || Date.now() < coolUntil || !$("verdictScr").hidden) return;
+  if (!a || a.burst || a.judging || !canCall() || !$("verdictScr").hidden) return;
   if (sh <= 5) { msg("Too blurry or dark. Move closer or use the torch"); return; }
   if (!a.plan) {
     if (!a.planning && steady && Date.now() > a.lastCap + 900) { a.lastCap = Date.now(); a.keys.push(g); makePlan(grab(), true); }
@@ -1204,8 +1385,9 @@ $("vBack").onclick = $("vMore").onclick = () => { show("scanner"); setMode("auth
 $("vDone").onclick = () => { show("scanner"); setMode("table"); };
 
 /* ---- diagnostics: tap the top bar (also shown by itself when a scan is slow or fails) ---- */
-function showDiag() {
-  const d = $("diag"); d.hidden = false;
+let diagAuto = false;
+function showDiag(auto) {
+  const d = $("diag"); d.hidden = false; diagAuto = !!auto;
   const upd = () => { if (d.hidden) return;
     const v = video.getBoundingClientRect();
     d.textContent = "v" + document.querySelector('meta[name="build"]')?.content
@@ -1216,5 +1398,6 @@ function showDiag() {
     setTimeout(upd, 1000); };
   upd();
 }
-document.querySelector(".pillbar").addEventListener("click", () => { if ($("diag").hidden) showDiag(); else $("diag").hidden = true; });
+document.querySelector(".pillbar").addEventListener("click", () => { if ($("diag").hidden) showDiag(false); else $("diag").hidden = true; });
+window.__fs = { tbl };          // for automated tests
 window.__appLoaded = true;

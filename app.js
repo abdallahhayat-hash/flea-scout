@@ -11,7 +11,7 @@ const money = (n) => n == null || isNaN(n) ? "—" : "$" + Math.round(n).toLocal
 const range = (a, b) => a == null ? "—" : (b == null || Math.round(a) === Math.round(b) ? money(a) : money(a) + "–" + Math.round(b).toLocaleString("en-US"));
 const https = (u) => typeof u === "string" && /^https:\/\//i.test(u) ? u : null;
 const ebay = (q, sold) => "https://www.ebay.com/sch/i.html?_nkw=" + encodeURIComponent(q) + (sold ? "&LH_Sold=1&LH_Complete=1" : "");
-const show = (id) => { for (const s of ["start", "scanner", "details", "verdictScr"]) $(s).hidden = s !== id; };
+const show = (id) => { for (const s of ["start", "scanner", "details", "verdictScr", "amberScr"]) $(s).hidden = s !== id; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("fs2." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -464,8 +464,10 @@ let mode = "table";
 // keep = return to an inspection in progress instead of starting a new one
 function setMode(m, keep) {
   mode = m;
-  for (const [id, k] of [["mTable", "table"], ["mItem", "item"], ["mAuth", "auth"]]) { $(id).classList.toggle("on", m === k); $(id).setAttribute("aria-selected", m === k); }
-  $("modeLbl").textContent = { table: "· Market scan", item: "· Item inspect", auth: "· Real or fake?" }[m];
+  for (const [id, k] of [["mTable", "table"], ["mItem", "item"], ["mAuth", "auth"], ["mAmber", "amber"]]) { $(id).classList.toggle("on", m === k); $(id).setAttribute("aria-selected", m === k); }
+  $("modeLbl").textContent = { table: "· Market scan", item: "· Item inspect", auth: "· Real or fake?", amber: "· Amber test" }[m];
+  $("amberCard").hidden = $("amberBar").hidden = m !== "amber";
+  if (m !== "amber") setTorch(false);
   $("layer").hidden = m !== "table";
   $("still").hidden = m !== "table" || !tbl.still;
   $("reticle").hidden = m === "table";
@@ -477,11 +479,13 @@ function setMode(m, keep) {
   $("finds").textContent = ""; $("scanTag").hidden = true; $("deal").hidden = true; clearInterval(tickIv);
   if (m === "table") { selIt = null; for (const i of tbl.items) i.ringEl.classList.remove("sel"); countLine(); fitKey = ""; placeTags(); msg(tbl.items.length ? "Tap any item or tag to see it" : "Hold the table in view"); }
   else if (m === "auth") { if (keep && auth) renderAuth(); else startAuth(pendingHint); }
+  else if (m === "amber") { if (keep && amb) renderAmber(); else startAmber(pendingHint); }
   else startItem(pendingHint);
   pendingHint = null;
 }
 $("mTable").onclick = () => { if (tbl.still) { clearStill(); startStream(); } setMode("table"); };
 $("mItem").onclick = () => { if (mode !== "item") setMode("item"); };
+$("mAmber").onclick = () => { if (mode === "amber") return; pendingHint = mode === "item" ? hintFromItem() : null; setMode("amber"); };
 $("mAuth").onclick = () => { if (mode === "auth") return; pendingHint = mode === "item" ? hintFromItem() : null; setMode("auth"); };
 function msg(t, err) { $("msg").textContent = t; $("msg").style.color = err ? "var(--red)" : ""; }
 function busy(on) { document.querySelector(".dot").classList.toggle("busy", on); }
@@ -524,6 +528,7 @@ function tick() {
   calmN = motion <= 5 ? calmN + 1 : 0;
   if (mode === "table") tableTick(g, steady, calmN);
   else if (mode === "auth") authTick(g, steady, sh);
+  else if (mode === "amber") amberTick(g, steady, sh);
   else itemTick(g, steady, sh);
 }
 
@@ -873,7 +878,7 @@ function paintSeg(seg, w) { for (const b of seg.querySelectorAll("button")) b.cl
 async function openTagSheet(it, price) {
   navigator.vibrate?.(15);
   const hint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop: null,
-    tech: !!it.tech, parts: it.parts ?? null, works: it.works || null, maybe: !!it.maybe };
+    tech: !!it.tech, parts: it.parts ?? null, works: it.works || null, maybe: !!it.maybe, chance: it.chance ?? null };
   sheetHint = hint; sheetIt = it;
   $("tsImg").hidden = true;
   hint.cropP = cropBox(it.img, it.box_2d).catch(() => null).then((c) => { hint.crop = c; if (sheetHint === hint && c) { $("tsImg").src = c; $("tsImg").hidden = false; } return c; });
@@ -884,7 +889,9 @@ async function openTagSheet(it, price) {
   $("tsWorks").hidden = !it.tech; paintSeg($("tsWorks"), it.works);
   $("tsHuntBox").hidden = !huntable(it); $("tsHuntView").hidden = true; $("tsGems").textContent = ""; $("tsHuntNote").textContent = "";
   $("tsHunt").disabled = false; $("tsHunt").firstChild.textContent = it.closer ? "🔍 Hunt: " + it.closer : "🔍 Hunt for amber & gems";
-  $("tsAuth").firstChild.textContent = it.maybe ? "Is it real?" : "Inspect";
+  sheetAmber = isAmberish(it);
+  $("tsAuth").firstChild.textContent = sheetAmber ? "Amber test" : it.maybe ? "Is it real?" : "Inspect";
+  $("tsAuth").lastChild.textContent = sheetAmber ? "real amber or plastic?" : "real or fake?";
   $("tagSheet").classList.toggle("pick", !!it.pick);
   $("tagSheet").classList.toggle("maybe", !!it.maybe);
   $("tagSheet").hidden = false; $("tagSheet").scrollTop = 0;
@@ -919,7 +926,8 @@ async function leaveTable(m) {
   if (tbl.still) { $("still").hidden = true; startStream(); }
   setMode(m);
 }
-$("tsAuth").onclick = () => leaveTable("auth");
+let sheetAmber = false;
+$("tsAuth").onclick = () => leaveTable(sheetAmber ? "amber" : "auth");
 $("tsItem").onclick = () => leaveTable("item");
 $("tsClose").onclick = closeSheet;
 $("tsHunt").onclick = () => { if (sheetIt) huntGems(sheetIt); };
@@ -1001,7 +1009,7 @@ JSON: {"note":"","finds":[{"box_2d":[0,0,0,0],"kind":"","short":"","chance":0,"v
       mk.onclick = open; li.firstChild.onclick = open;
       V.append(mk); L.append(li);
     });
-    note.textContent = finds.length ? finds.length + " possible find" + (finds.length > 1 ? "s" : "") + " (orange tags). Tap one, then \"Is it real?\" to check it." : (data?.note || "Nothing here looks like amber or gems. Mostly plastic or glass.");
+    note.textContent = finds.length ? finds.length + " possible find" + (finds.length > 1 ? "s" : "") + " (orange tags). Tap one to test it." : (data?.note || "Nothing here looks like amber or gems. Mostly plastic or glass.");
     navigator.vibrate?.(finds.length ? [20, 40, 20] : 15);
   } catch (e) { if (sheetHint === mine) note.textContent = e.message; }
   finally { clearInterval(iv); it.hunting = false; if (sheetHint === mine) { B.disabled = false; lab.textContent = old; } }
@@ -1564,6 +1572,243 @@ function fillVerdict() {
 }
 $("vBack").onclick = $("vMore").onclick = () => { show("scanner"); setMode("auth", true); };
 $("vDone").onclick = () => { show("scanner"); setMode("table"); };
+
+/* ================= AMBER SCANNER ================= */
+// Plastic, resin, glass and copal can look exactly like amber in a photo, so no single look decides it.
+// This runs the tests an amber dealer can do at a stall without water: close-up, light shining through it,
+// UV glow, and what your hands, ears and nose tell you. Each result is weighed by how strongly it separates
+// real amber from look-alikes (a likelihood ratio, from gemology), and the phone combines them into one
+// probability, so you can see exactly what each test contributed instead of trusting one AI guess.
+const AMBER_STEPS = [
+  { id: "close", label: "Close-up", need: 2, tip: "Hold the bead or strand 8–12 cm from the camera in daylight, torch off. Turn it a little between shots." },
+  { id: "light", label: "Light through", need: 2, skip: true, tip: "Hold it up between the camera and a bright light (sky, window, lamp, or a friend's phone torch) so light shines THROUGH it." },
+  { id: "uv", label: "UV glow", need: 2, skip: true, tip: "In shade, shine a UV torch (365 nm) on it from about 5 cm, phone torch off, then tap Snap. Real amber glows milky blue-white." },
+  { id: "ask", label: "Hands & nose" },
+];
+// [likelihood ratio (real amber vs look-alike), what it means]
+const AMBER_LR = {
+  uv: { blue_white: [8, "milky blue-white glow, typical of Baltic amber"], bright_white: [2, "bright chalky glow: amber, but also copal"], green_yellow: [1.5, "greenish-yellow glow: some amber, also some resins"], none_violet: [0.12, "no glow, only the torch's purple: typical of plastic and glass"] },
+  inclusions: { natural: [3, "irregular natural inclusions or flow layers"], spangles: [1.6, "sun-spangle flakes (heat-treated amber, sometimes imitated)"], clean: [1, "clear, nothing inside"], round_bubbles: [0.3, "perfectly round bubbles: poured resin or plastic"], swirl_lines: [0.25, "pour swirls or streaks: cast resin or plastic"] },
+  glow: { warm_internal_glow: [1.6, "light goes in and it glows from inside"], dull_uniform: [0.6, "dull, evenly coloured all through"] },
+  uniformity: { natural_variation: [1.8, "beads vary in size, shape and colour"], identical: [0.3, "beads identical, like they came from one mold"] },
+  seams: { seen: [0.05, "mold seam or casting line"], not_seen: [1.1, "no mold seams"] },
+  holes: { hand_drilled: [1.6, "drill holes slightly uneven or chipped"], molded_smooth: [0.4, "holes smooth or flared, molded in"] },
+  surface: { crazed_or_oxidized: [2.5, "fine crazing or darker aged patina"], fresh_polish: [1, "freshly polished"], plastic_sheen: [0.4, "wet-looking plastic sheen, soft edges"] },
+  temp: { warm: [1.3, "feels warm, not cold"], cold: [0.08, "feels cold like glass or stone"] },
+  weight: { very_light: [1.4, "very light for its size"], heavy: [0.25, "heavy like glass or stone"] },
+  smell: { pine: [4, "faint pine / resin smell after rubbing"], chemical: [0.1, "chemical or burnt-plastic smell"], nothing: [0.8, "no smell after rubbing"] },
+  static: { yes: [1.4, "picks up hair or paper after rubbing"], no: [0.5, "no static after rubbing"] },
+  sound: { soft: [1.4, "soft, muffled sound when knocked together"], sharp: [0.7, "sharp plastic click"], glassy: [0.15, "high glassy clink"] },
+};
+const AMBER_NAMES = { uv: "UV glow", inclusions: "Inside, with light through it", glow: "How light passes through", uniformity: "Strand uniformity", seams: "Mold seams", holes: "Drill holes", surface: "Surface", temp: "Feel (warm or cold)", weight: "Weight", smell: "Smell after rubbing", static: "Static", sound: "Sound when knocked" };
+const AMBER_Q = [
+  { id: "temp", q: "Touch it to your lip or cheek for 3 seconds. It feels…", a: [["warm", "Warm-ish, not cold"], ["cold", "Cold like glass or stone"]] },
+  { id: "weight", q: "For its size it feels…", a: [["very_light", "Very light, almost nothing"], ["heavy", "Heavy, like glass or stone"]] },
+  { id: "smell", q: "Rub it hard on your sleeve for 20 seconds, then smell it right away:", a: [["pine", "Faint pine / resin / incense"], ["chemical", "Chemical or burnt plastic"], ["nothing", "Nothing"]] },
+  { id: "static", q: "Right after rubbing, hold it just above a hair or a tiny bit of paper. Does it lift it?", a: [["yes", "Yes"], ["no", "No"]] },
+  { id: "sound", q: "Gently knock two beads together. The sound is…", a: [["soft", "Soft, muffled \"tock\""], ["sharp", "Sharp plastic click"], ["glassy", "High glassy clink"]] },
+];
+let amb = null;
+const isAmberish = (it) => /amber|copal|bead/i.test((it?.name || "") + " " + (it?.short || ""));
+
+function startAmber(hint) {
+  amb = { id: Date.now(), hint: hint || {}, name: hint?.name || "", step: 0, frames: [], keys: [], lastCap: 0, answers: {}, skipped: {}, result: null, busy: false };
+  if (hint?.crop) amb.frames.push({ step: "close", img: hint.crop, stats: null, t: Date.now() });   // the photo from the table counts as the first close-up
+  setTorch(false);
+  renderAmber();
+}
+const ambStep = () => AMBER_STEPS[amb.step];
+const ambCount = (id) => amb.frames.filter((f) => f.step === id).length;
+function setTorch(on) { const t = stream?.getVideoTracks()[0]; if (t?.getCapabilities?.().torch) t.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); }
+
+// colour of the centre of the view: mean R,G,B and the share of blue-white (amber-like UV glow) and violet (reflected UV) pixels
+function ambStats(crop) {
+  const c = document.createElement("canvas"); c.width = 64; c.height = 48;
+  const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(video, crop[0] + crop[2] * 0.25, crop[1] + crop[3] * 0.25, crop[2] * 0.5, crop[3] * 0.5, 0, 0, 64, 48);
+  const d = x.getImageData(0, 0, 64, 48).data; let R = 0, G = 0, B = 0, bw = 0, vi = 0; const n = d.length / 4;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2]; R += r; G += g; B += b;
+    if (b > r + 12 && g > r && Math.abs(g - b) < 55 && (r + g + b) / 3 > 70) bw++;
+    if (b > g + 25 && r > g + 5) vi++;
+  }
+  return { r: Math.round(R / n), g: Math.round(G / n), b: Math.round(B / n), blueWhite: Math.round(bw / n * 100), violet: Math.round(vi / n * 100) };
+}
+function amberCapture(g) {
+  const a = amb, st = ambStep(); if (!a || !st.need || a.busy || !video.videoWidth) return;
+  const vw = video.videoWidth, vh = video.videoHeight, crop = [vw * 0.15, vh * 0.2, vw * 0.7, vh * 0.6];
+  if (g) a.keys.push(g);
+  a.lastCap = Date.now();
+  a.frames.push({ step: st.id, img: frameJpeg(1280, crop), stats: ambStats(crop), t: Date.now() });
+  navigator.vibrate?.(20);
+  const r = $("reticle"); r.classList.add("snap"); setTimeout(() => r.classList.remove("snap"), 220);
+  if (ambCount(st.id) >= st.need) setTimeout(() => { if (amb === a && ambStep() === st) ambNext(); }, 500);
+  renderAmber();
+}
+function ambNext() {
+  const a = amb; a.step = Math.min(a.step + 1, AMBER_STEPS.length - 1); a.keys = []; a.stepAt = Date.now();
+  if (ambStep().id === "uv") setTorch(false);
+  if (ambStep().id === "ask") openAmberQs();
+  renderAmber();
+}
+function amberTick(g, steady, sh) {
+  $("reticle").classList.toggle("steady", steady);
+  const a = amb, st = a && ambStep();
+  if (!st?.need || a.busy || !$("amberScr").hidden) return;
+  if (ambCount(st.id) >= st.need) return;
+  if (st.id === "uv") { msg("Shine the UV torch on it, then tap Snap (twice, from two angles)"); return; }   // never auto: a daylight shot would read as "no glow"
+  const minSharp = st.id === "uv" ? 1.5 : st.id === "light" ? 3 : 4.5;      // UV and backlit shots are dark: allow softer frames
+  if (sh <= minSharp) { msg(st.id === "uv" ? "Darker spot, UV torch closer" : "Too blurry. Hold it a bit further away"); return; }
+  if (!steady || Date.now() - a.lastCap < 900) return;
+  if (!a.keys.every((k) => mad(g, k) > 8)) { msg("Turn it a little for the next shot"); return; }
+  amberCapture(g);
+}
+// a tap that lands just after the step changed was meant for the previous step: ignore it
+$("ambShot").onclick = () => { if (amb && ambStep().need && Date.now() - (amb.stepAt || 0) > 800) amberCapture(grayFull()); };
+$("ambSkip").onclick = () => {
+  if (!amb) return; const st = ambStep();
+  if (!st.need) { openAmberQs(); return; }
+  if (st.id === "uv") amb.frames = amb.frames.filter((f) => f.step !== "uv");      // "No UV light": drop any stray shots
+  if (!ambCount(st.id)) amb.skipped[st.id] = true;
+  ambNext();
+};
+$("ambGo").onclick = () => { if (amb && ambCount("close")) { if (ambStep().id !== "ask") { amb.step = AMBER_STEPS.length - 1; } openAmberQs(); } };
+
+function renderAmber() {
+  const a = amb; if (mode !== "amber" || !a) return;
+  $("ambName").textContent = a.name || "Amber test";
+  const C = $("ambSteps"); C.textContent = "";
+  AMBER_STEPS.forEach((s, i) => {
+    const n = s.need ? ambCount(s.id) : Object.keys(a.answers).length, done = s.need ? n >= s.need : n > 0;
+    const b = el("button", { cls: "chk" + (done ? " ok" : a.skipped[s.id] ? " warn" : "") + (i === a.step ? " aim" : ""), type: "button" },
+      [el("b", { text: done ? "✓" : a.skipped[s.id] ? "–" : String(i + 1) }), s.label + (s.need && !done ? " " + n + "/" + s.need : "")]);
+    b.onclick = () => { if (s.id === "ask") { a.step = i; openAmberQs(); } else { a.step = i; a.keys = []; a.stepAt = Date.now(); delete a.skipped[s.id]; if (s.id === "uv") setTorch(false); renderAmber(); } };
+    C.append(b);
+  });
+  const st = ambStep();
+  $("ambSkip").textContent = st.id === "uv" ? "No UV light" : st.id === "light" ? "Skip" : st.id === "close" ? "Next" : "Questions";
+  $("ambSkip").disabled = st.id === "close" && !ambCount("close");
+  $("ambShot").disabled = !st.need || a.busy;
+  $("ambGo").disabled = !ambCount("close") || a.busy;
+  $("ambGo").textContent = a.busy ? "Analyzing…" : a.result ? "Analyze again" : "Analyze";
+  $("countLbl").textContent = a.frames.length + " photo" + (a.frames.length === 1 ? "" : "s");
+  if (!a.busy) msg(st.tip || "Answer the quick questions, then Analyze");
+}
+
+function openAmberQs() {
+  const L = $("aqList"); L.textContent = "";
+  for (const q of AMBER_Q) {
+    const fs = el("fieldset", { cls: "q" }, [el("legend", { text: q.q })]);
+    for (const [v, t] of [...q.a, ["skip", "Didn't try"]]) {
+      const inp = el("input", { type: "radio", name: "aq_" + q.id, value: v }); if ((amb.answers[q.id] || "skip") === v) inp.checked = true;
+      fs.append(el("label", {}, [inp, el("span", { text: t })]));
+    }
+    L.append(fs);
+  }
+  $("aqDlg").showModal();
+}
+$("aqForm").addEventListener("submit", (e) => {
+  const a = amb; if (!a) return;
+  for (const q of AMBER_Q) { const c = $("aqForm").querySelector(`input[name="aq_${q.id}"]:checked`); if (c && c.value !== "skip") a.answers[q.id] = c.value; else delete a.answers[q.id]; }
+  renderAmber();
+  if (e.submitter?.value === "go") setTimeout(analyzeAmber, 0);
+});
+
+// naive-Bayes combination, tempered (×0.8 in log space) because the tests aren't fully independent
+function amberScore(obs, answers, prior) {
+  let lo = Math.log(prior / (1 - prior));
+  const rows = [];
+  for (const k of Object.keys(AMBER_LR)) {
+    const v = answers[k] ?? obs?.[k], e = AMBER_LR[k][v];
+    if (e) lo += 0.8 * Math.log(e[0]);
+    rows.push({ k, v: v || "", lr: e ? e[0] : 1, text: e ? e[1] : v === "unclear" ? "couldn't tell from the photos" : "not tested" });
+  }
+  let p = 1 / (1 + Math.exp(-lo));
+  const uvDone = !!AMBER_LR.uv[obs?.uv], smellDone = !!AMBER_LR.smell[answers.smell];
+  const cap = uvDone || smellDone ? 0.98 : 0.9;                           // without a UV or smell test, never claim more than 90%
+  p = Math.min(cap, Math.max(0.01, p));
+  return { p, rows, capped: p === cap && cap < 0.98 };
+}
+
+async function analyzeAmber() {
+  const a = amb; if (!a || a.busy || !ambCount("close")) return;
+  a.busy = true; busy(true); renderAmber();
+  const stop = ticking("Weighing the evidence"); msg("Checking every photo against real amber and its look-alikes…");
+  const pics = [...a.frames.filter((f) => f.step === "close").slice(-3), ...a.frames.filter((f) => f.step === "light").slice(-3), ...a.frames.filter((f) => f.step === "uv").slice(-3)];
+  const lab = { close: "close-up in normal light", light: "light shining THROUGH it", uv: "under a UV torch" };
+  const stats = pics.map((f, i) => f.stats ? `${i + 1}) R${f.stats.r} G${f.stats.g} B${f.stats.b}, blue-white ${f.stats.blueWhite}%, violet ${f.stats.violet}%` : "").filter(Boolean).join("; ");
+  try {
+    const { data } = await gem([...pics.map((f) => ({ img: f.img })), { text:
+`You are a gemologist specialising in amber, checking a bead, strand or piece at a flea market${a.name ? " (the buyer thinks: " + a.name + ")" : ""}.
+Plastic (acrylic, polyester, phenolic/bakelite, celluloid), cast resin, glass, copal and pressed amber are the common look-alikes, and good ones look identical in photos. Judge ONLY what you can actually see; answer "unclear" when you can't. Do not guess towards amber.
+The ${pics.length} photos are, in order: ${pics.map((f, i) => `${i + 1}) ${lab[f.step]}`).join(", ")}.${a.skipped.uv || !pics.some((f) => f.step === "uv") ? " No UV photo was taken: uv must be not_tested." : ""}
+Camera colour measurements of the centre of the photos: ${stats || "none"}. If the photos labelled UV don't look like they were taken under a UV torch (no violet cast, ordinary daylight colours), answer uv: unclear — never treat a normal-light photo as "no glow". Under a 365 nm UV torch, Baltic amber usually glows milky blue-white (greenish on oxidised surfaces, brightest on fresh chips and drill holes); copal glows bright chalky white; most plastics and glass show only the torch's violet reflection, though some plastics glow too.
+Report for the SAME piece across the photos:
+uv: blue_white | bright_white | green_yellow | none_violet | not_tested | unclear
+inclusions (light-through photos): natural (irregular plant bits, irregular or elongated bubbles, flow layers) | spangles (disc-shaped "sun spangle" flakes) | clean | round_bubbles (perfectly spherical bubbles) | swirl_lines (pour swirls or streaks) | unclear
+glow (light-through photos): warm_internal_glow | dull_uniform | unclear
+uniformity: natural_variation | identical (beads identical in size, shape and colour) | single_piece | unclear
+seams: seen | not_seen | unclear
+holes: hand_drilled (slightly off-centre, chipped edges) | molded_smooth (perfectly smooth or flared) | not_visible
+surface: crazed_or_oxidized (fine crazing, darker reddish patina) | fresh_polish | plastic_sheen (wet-looking, soft-edged, too even) | unclear
+Also: what (amber|pressed_amber|copal|plastic|glass|other|unclear), copal_risk (true if copal is a real possibility), evidence: 3-6 concrete observations with sign amber|fake|neutral, value_if_real and value_if_fake in USD for this piece on eBay, best_next_test: the single most useful extra test that is non-destructive and doable at a stall without water.
+JSON: {"what":"","uv":"","inclusions":"","glow":"","uniformity":"","seams":"","holes":"","surface":"","copal_risk":false,"evidence":[{"point":"","sign":"amber|fake|neutral"}],"value_if_real":0,"value_if_fake":0,"best_next_test":""}` }], { kind: "best", think: true });
+    if (amb !== a) return;
+    if (!data || !data.what) throw new Error("No answer came back. Try Analyze again.");
+    const prior = Math.min(0.5, Math.max(0.05, (num(a.hint.chance) ?? 20) / 100));   // most amber-looking beads at markets aren't amber
+    // on-device check: "UV" shots that are bright, with no violet and no blue-white at all, weren't really UV-lit
+    const uvF = pics.filter((f) => f.step === "uv" && f.stats);
+    if (data.uv === "none_violet" && uvF.length && uvF.every((f) => f.stats.violet < 3 && f.stats.blueWhite < 3 && (f.stats.r + f.stats.g + f.stats.b) / 3 > 110)) { data.uv = "unclear"; a.uvDoubt = true; }
+    a.result = { obs: data, ...amberScore(data, a.answers, prior), pics };
+    stop(); $("scanTag").hidden = true;
+    navigator.vibrate?.(a.result.p >= 0.7 ? 40 : [60, 60, 60]);
+    fillAmber(); show("amberScr");
+  } catch (e) { if (amb === a) handleErr(e); }
+  finally { stop(); a.busy = false; busy(false); renderAmber(); }
+}
+
+function amberLabel(p) {
+  return p >= 0.9 ? ["VERY LIKELY AMBER", "real"] : p >= 0.7 ? ["PROBABLY AMBER", "real"] : p >= 0.4 ? ["CAN'T TELL YET", "unsure"] : p >= 0.15 ? ["PROBABLY NOT AMBER", "fake"] : ["ALMOST CERTAINLY FAKE", "fake"];
+}
+function fillAmber() {
+  const a = amb, R = a.result, o = R.obs, [lab, cls] = amberLabel(R.p);
+  $("amBadge").className = "vBadge " + cls; $("amPct").textContent = Math.round(R.p * 100) + "%"; $("amLab").textContent = lab; $("amName").textContent = a.name || "Amber test";
+  const what = { amber: "Looks like amber", pressed_amber: "Looks like pressed amber (real amber, lower value)", copal: "Looks like copal (young resin, worth much less)", plastic: "Looks like plastic", glass: "Looks like glass", other: "Looks like something else" }[o.what] || "";
+  $("amHead").textContent = (what ? what + ". " : "") + (R.capped ? "Capped at 90% until you do the UV or smell test." : "");
+  const W = $("amWarn"); W.textContent = "";
+  if (o.copal_risk || o.uv === "bright_white" || o.what === "copal") W.append(el("li", { text: "Could be copal: young tree resin that looks and glows like amber but is worth a fraction. A drop of acetone makes copal sticky (ask before testing)." }));
+  if (o.what === "pressed_amber") W.append(el("li", { text: "Pressed amber is real amber chips fused together: genuine, but worth less than solid amber." }));
+  $("amWarnBox").hidden = !W.children.length;
+  const real = num(o.value_if_real) ?? a.hint.val ?? null, fake = num(o.value_if_fake) ?? 3;
+  $("amReal").textContent = money(real); $("amFake").textContent = money(fake);
+  const ev = real != null ? R.p * real + (1 - R.p) * fake : null, net = (x) => x - x * 0.136 - 0.4, ask = a.hint.ask;
+  $("amAdvice").textContent = ev == null ? "" : "On average it's worth about " + money(ev) + " to you at " + Math.round(R.p * 100) + "%. "
+    + (ask != null ? (net(ev) - ask >= 10 ? "At " + money(ask) + " the odds are on your side." : "At " + money(ask) + " it's a gamble: offer under " + money(Math.max(1, net(ev) * 0.5)) + ".") : "Pay under " + money(Math.max(1, net(ev) * 0.5)) + " unless a stronger test pushes it higher.");
+  const K = $("amLinks"); K.textContent = ""; const q = a.name && !/maybe/i.test(a.name) ? a.name : "baltic amber beads";
+  K.append(el("a", { href: ebay(q, true), target: "_blank", rel: "noopener", cls: "o", text: "Sold on eBay" }));
+  // how each test counted
+  const L = $("amRows"); L.textContent = "";
+  for (const r of R.rows.filter((x) => x.lr !== 1 || x.text !== "not tested").concat(R.rows.filter((x) => x.lr === 1 && x.text === "not tested"))) {
+    const s = Math.log(r.lr), w = Math.min(100, Math.abs(s) / Math.log(10) * 100);
+    L.append(el("li", { cls: r.lr > 1 ? "g" : r.lr < 1 ? "f" : "n" }, [
+      el("b", { text: AMBER_NAMES[r.k] }),
+      el("span", { text: r.lr === 1 ? r.text : r.text + (r.lr > 1 ? " · ×" + r.lr + " toward amber" : " · ×" + Math.round(1 / r.lr) + " toward fake") }),
+      el("i", { style: `width:${w}%` })]));
+  }
+  // what would settle it
+  const N = $("amNext"); N.textContent = "";
+  if (!AMBER_LR.uv[o.uv]) N.append(el("li", { text: "UV torch (365 nm, about $5–10 on a keyring): the strongest test you can do at a stall. Real amber glows milky blue-white; plastic and glass just look purple." }));
+  if (!a.answers.smell) N.append(el("li", { text: "Rub it hard on your sleeve for 20 s and smell: pine/resin is a strong sign of amber, a chemical smell means plastic." }));
+  if (!ambCount("light")) N.append(el("li", { text: "Hold it up to the sky or a lamp: real amber shows natural, irregular inclusions; perfectly round bubbles or swirls mean resin or plastic." }));
+  if (!a.answers.temp) N.append(el("li", { text: "Touch it to your lip: cold means glass or stone." }));
+  if (a.uvDoubt) N.prepend(el("li", { text: "Your UV photos looked like normal light, so they weren't counted. Shine the UV torch close, in shade, and snap again." }));
+  if (o.best_next_test && !(/uv/i.test(o.best_next_test) && !AMBER_LR.uv[o.uv])) N.append(el("li", { text: o.best_next_test }));
+  $("amNextBox").hidden = !N.children.length;
+  const E = $("amEv"); E.textContent = "";
+  for (const x of o.evidence || []) E.append(el("li", { cls: x.sign === "amber" ? "g" : x.sign === "fake" ? "f" : "", text: (x.sign === "amber" ? "✓ " : x.sign === "fake" ? "✕ " : "• ") + (x.point || "") }));
+  const T = $("amThumbs"); T.textContent = ""; R.pics.forEach((f) => T.append(el("img", { src: f.img, alt: f.step + " photo" })));
+}
+$("amBack").onclick = $("amMore").onclick = () => { show("scanner"); setMode("amber", true); };
+$("amDone").onclick = () => { show("scanner"); setMode("table"); };
 
 /* ---- diagnostics: tap the top bar (also shown by itself when a scan is slow or fails) ---- */
 let diagAuto = false;

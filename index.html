@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a0d12">
-<meta name="build" content="4.4">
+<meta name="build" content="4.5">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Flea Scout</title>
@@ -12,7 +12,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;700;800;900&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=4.4">
+<link rel="stylesheet" href="style.css?v=4.5">
 </head>
 <body>
 
@@ -24,7 +24,7 @@
   <label class="btn ghost">Scan a photo instead<input type="file" id="galIn2" accept="image/*"></label>
   <button class="link" id="openSet">Settings</button>
   <p class="note" id="keyNote"></p>
-  <small class="ver">version 4.4</small>
+  <small class="ver">version 4.5</small>
  </div>
 </section>
 
@@ -51,6 +51,10 @@
    <div class="prog"><i id="aProg"></i></div>
    <div class="chks" id="aChecks"></div>
   </div>
+  <div class="card" id="amberCard" hidden>
+   <div class="t"><h2 id="ambName">Amber test</h2><span>real amber or plastic?</span></div>
+   <div class="chks" id="ambSteps"></div>
+  </div>
  </div>
  <div class="reticle" id="reticle" hidden><i></i><i></i><i></i><i></i></div>
  <div class="scanTag" id="scanTag" hidden></div>
@@ -69,6 +73,11 @@
   <div class="tsBtns"><button class="btn gold two" id="tsAuth">Inspect<small>real or fake?</small></button><button class="btn ghost two" id="tsItem">Details<small>price &amp; condition</small></button></div>
  </div>
  <div class="hudBottom">
+  <div class="authBar" id="amberBar" hidden>
+   <button class="btn ghost sm" id="ambShot" type="button">Snap</button>
+   <button class="btn ghost sm" id="ambSkip" type="button">Next</button>
+   <button class="btn amber sm" id="ambGo" type="button" disabled>Analyze</button>
+  </div>
   <div class="authBar" id="authBar" hidden>
    <button class="btn ghost sm" id="authShot">Capture this view</button>
    <button class="btn gold sm" id="verdictBtn" disabled>Get verdict</button>
@@ -80,6 +89,7 @@
     <button id="mTable" class="on" role="tab" aria-selected="true">Table</button>
     <button id="mItem" role="tab" aria-selected="false">Item</button>
     <button id="mAuth" role="tab" aria-selected="false">Real?</button>
+    <button id="mAmber" role="tab" aria-selected="false">Amber</button>
    </div>
    <label class="icon file" id="galLbl" aria-label="Scan a photo from your library"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg><input type="file" id="galIn" accept="image/*"></label>
    <button class="icon" id="moreBtn" aria-label="Item details" hidden>⋯</button>
@@ -113,6 +123,25 @@
  </div>
 </section>
 
+<section id="amberScr" class="screen sheet" hidden>
+ <header><button class="icon dark" id="amBack" aria-label="Back to camera">←</button><b>Amber test</b><span></span></header>
+ <div class="body">
+  <div class="vBadge" id="amBadge"><b id="amPct"></b><span id="amLab"></span><small id="amName"></small></div>
+  <p class="vHead" id="amHead"></p>
+  <div class="box" id="amWarnBox" hidden><h3>Watch out</h3><ul class="flags" id="amWarn"></ul></div>
+  <div class="box"><h3>What it's worth</h3>
+   <div class="vals"><div><span>IF AMBER</span><b id="amReal">—</b></div><div><span>IF FAKE</span><b id="amFake">—</b></div></div>
+   <p class="vAdvice" id="amAdvice"></p>
+   <div class="links" id="amLinks"></div>
+  </div>
+  <div class="box"><h3>How each test counted</h3><ul class="amRows" id="amRows"></ul></div>
+  <div class="box" id="amNextBox"><h3>To be surer</h3><ul id="amNext"></ul></div>
+  <div class="box"><h3>What it saw</h3><ul class="ev" id="amEv"></ul></div>
+  <div class="box"><h3>Photos used</h3><div class="thumbs" id="amThumbs"></div></div>
+  <div class="row wrap"><button class="btn" id="amMore">Add more tests</button><button class="btn ghost sm" id="amDone">Back to table</button></div>
+  <p class="small">The percentage combines every test you did, each weighted by how well it separates real amber from plastic, resin, glass and copal. Photos alone can't settle it: the UV and smell tests carry the most weight. For an expensive piece, a lab or an amber dealer can confirm it.</p>
+ </div>
+</section>
 <section id="verdictScr" class="screen sheet" hidden>
  <header><button class="icon dark" id="vBack" aria-label="Back to camera">←</button><b>Real or fake?</b><span></span></header>
  <div class="body">
@@ -133,6 +162,14 @@
  </div>
 </section>
 
+<dialog id="aqDlg">
+ <form method="dialog" id="aqForm">
+  <h2>Hands &amp; nose</h2>
+  <p class="small">What the camera can't sense. Each one you answer makes the result more reliable. No water needed, nothing gets damaged.</p>
+  <div id="aqList"></div>
+  <div class="row"><button class="btn amber" value="go">Analyze</button><button class="link" value="later">Back</button></div>
+ </form>
+</dialog>
 <dialog id="qDlg">
  <form method="dialog" id="qForm">
   <h2>Quick questions</h2>
@@ -183,6 +220,6 @@ addEventListener("error", function(e){ __showErr((e.message||"error")+(e.filenam
 addEventListener("unhandledrejection", function(e){ var r=e.reason; __showErr("async: "+(r&&r.message||r)); });
 setTimeout(function(){ if(!window.__appLoaded) __showErr("app.js didn't load. Close the app fully and reopen it."); }, 6000);
 </script>
-<script type="module" src="app.js?v=4.4"></script>
+<script type="module" src="app.js?v=4.5"></script>
 </body>
 </html>

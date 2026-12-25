@@ -222,3 +222,5 @@ details.adv[open]{display:flex;flex-direction:column;gap:10px}
 .amRows li.n b{opacity:.6}
 #amBadge b{font-size:48px}
 #amBadge span{font-weight:900;letter-spacing:.02em}
+/* iOS home-screen app: position:fixed + inset:0 stops short of the bottom edge; use the full large viewport */
+@media (display-mode: standalone){.screen{bottom:auto;height:100vh;height:100lvh}}

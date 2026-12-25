@@ -658,7 +658,8 @@ async function scanTable(g, photo) {
   const iv = setInterval(() => {
     if (tbl.scanId !== id || mode !== "table") return;
     const sec = Math.round((Date.now() - t0) / 1000);
-    if ((first || photo) && !tbl.items.length) msg(base + "… " + sec + "s");
+    const resting = Object.values(store.get("cool", {})).filter((t) => t > Date.now()).length;
+    if ((first || photo) && !tbl.items.length) msg(base + "… " + sec + "s" + (sec >= 8 && resting ? " (fast models hit today's free limit, using slower ones)" : ""));
     if (sec >= 10 && $("diag").hidden && !tbl.items.length) showDiag(true);  // slow first scan → show what's going on without needing a tap
   }, 1000);
   const live = () => tbl.scanId === id && mode === "table" && (photo ? tbl.still === photo : !tbl.still);
@@ -671,7 +672,7 @@ ELECTRONICS (graphics cards, RAM/DDR sticks, CPUs, motherboards, phones, console
 BEADS & JEWELRY PILES: most are plastic or glass, but look hard. Any bead, strand or piece that could be genuine amber (warm honey, cognac, cherry or opaque butterscotch/egg-yolk; translucent with bubbles or inclusions; slightly irregular hand-polished shapes), coral, turquoise, jade, pearl, silver or gold gets its OWN item with a tight box: "maybe":true, short like "Maybe amber", value = USD if genuine, "chance" 0-100, why = the visual cue. On the pile itself set "closer" to what might hide in it (2-4 words, e.g. "possible amber beads").
 Leave out tech/parts/maybe/chance/closer when they don't apply.
 JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":"","tech":false,"parts":null,"maybe":false,"chance":null,"closer":""}]}` }],
-      { kind: "smart", hedge: 6000, quick: true, onText: (t) => { if (live()) mergeItems(scan, extractItems(t), false); } });
+      { kind: "fast", hedge: 6000, quick: true, onText: (t) => { if (live()) mergeItems(scan, extractItems(t), false); } });
     if (!live()) return;
     const list = Array.isArray(data?.items) ? data.items : null;
     mergeItems(scan, list || [], true, !list);
@@ -1819,6 +1820,8 @@ function showDiag(auto) {
     d.textContent = "v" + document.querySelector('meta[name="build"]')?.content
       + " · model " + (diag.model || "none yet") + " · " + (diag.status === "waiting" ? "waiting " + Math.round((Date.now() - diag.t0) / 1000) + "s" : diag.status || "no call yet")
       + (diag.items ? " · " + diag.items : "") + (diag.err ? " · last error: " + diag.err : "")
+      + (() => { const c = store.get("cool", {}), now = Date.now(), r = Object.entries(c).filter(([, t]) => t > now).map(([m, t]) => m.replace("gemini-", "") + " " + (t - now > 36e5 ? Math.round((t - now) / 36e5) + "h" : Math.ceil((t - now) / 6e4) + "m"));
+        return r.length ? " · resting (free limit): " + r.join(", ") : ""; })()
       + " · camera " + video.videoWidth + "×" + video.videoHeight + " · shown " + Math.round(v.width) + "×" + Math.round(v.height)
       + " · screen " + scr.clientWidth + "×" + scr.clientHeight;
     setTimeout(upd, 1000); };

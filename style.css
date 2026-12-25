@@ -180,3 +180,30 @@ details.adv[open]{display:flex;flex-direction:column;gap:10px}
 .ring.sel{border:2.5px solid var(--cyan);box-shadow:0 0 0 3px #5fd8ff33,0 0 18px #5fd8ff88}
 .tagx{touch-action:manipulation;padding:5px 10px}
 .tagx.pick,.ring.pick{z-index:2}.ring.sel{z-index:3}.tagx{transition:left .12s linear,top .12s linear,opacity .25s}
+/* v4.4: maybe-gems (amber etc.), working / broken, hunt */
+:root{--amb:#ff9f43}
+.tagx.maybe{background:var(--amb);color:#140a00;border-color:var(--amb);z-index:2}
+.ring.maybe{border:2px dashed var(--amb);box-shadow:0 0 14px #ff9f4366}
+.tagSheet{max-height:min(70vh,640px);overflow:auto;overscroll-behavior:contain}
+.tagSheet.maybe{border-color:var(--amb);box-shadow:0 0 24px #ff9f4355}
+.tagSheet.maybe .tsTxt span{color:var(--amb)}
+.ebayLine.parts{color:#ffb4a8}
+.tsTests{color:#d9e2ec!important;-webkit-line-clamp:4!important}
+.worksSeg{grid-column:1/-1;display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
+.worksSeg span{font-size:12px;font-weight:800;color:var(--mute);margin-right:2px}
+.worksSeg button{flex:1;min-height:40px;min-width:70px;border-radius:999px;border:1px solid var(--line);background:#ffffff10;color:#fff;font:inherit;font-size:14px;font-weight:800;touch-action:manipulation}
+.worksSeg button.on[data-w=yes]{background:var(--mint);color:#04140c;border-color:var(--mint)}
+.worksSeg button.on[data-w=no]{background:var(--red);color:#1a0505;border-color:var(--red)}
+.worksSeg button.on[data-w="?"]{background:#ffffff2a;border-color:#ffffff70}
+.tsHunt{grid-column:1/-1;display:grid;gap:8px}
+.btn.amber{background:var(--amb);color:#140a00;border:0}
+.btn.amber:disabled{opacity:.75}
+.huntView{position:relative;border-radius:12px;overflow:hidden;background:#000}
+.huntView img{display:block;width:100%;height:auto;max-height:38vh;object-fit:contain}
+.huntView .hb{position:absolute;border:2px solid var(--amb);border-radius:8px;background:#ff9f4318;color:#140a00;font-weight:900;font-size:11px;padding:0;display:flex;align-items:flex-start;justify-content:flex-start}
+.gems{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.gemRow{width:100%;text-align:left;display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:8px 10px;border-radius:12px;border:1px solid #ff9f4366;background:#ff9f4312;color:#fff;font:inherit}
+.gemRow b{font-size:14px}.gemRow span{color:var(--amb);font-weight:800;font-size:13px}
+.gemRow small{grid-column:1/-1;color:var(--mute);font-size:12px}
+#itemCard .worksSeg button{min-height:34px;font-size:13px}
+.huntView .hb i{font-style:normal;background:var(--amb);padding:0 5px;border-radius:0 0 6px 0;line-height:16px}

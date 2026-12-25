@@ -551,21 +551,26 @@ function ebayImage(img) {
 }
 // No setup needed: ask Gemini to search Google for eBay sold/listed prices. Cached per name.
 const webCache = new Map();
-function webPrice(name) {
+const webKey = (name, tech) => (tech ? "t:" : "") + String(name || "").toLowerCase().trim();
+const TECH_ASK = `This is electronics and many sold second-hand don't work. Give prices for WORKING units (low_usd/high_usd/typical_sold_usd) and, separately, for units sold "for parts or not working" (parts_low_usd/parts_high_usd/parts_typical_usd). Also "checks": 2-3 quick ways to judge at a flea-market stall, without plugging it in, whether it likely works (e.g. bent or burnt pins, bulging capacitors, burn marks or smell, cracked board, missing parts, tampered stickers), plus "test": the best way to actually test it if the seller has power.`;
+function webPrice(name, tech) {
   if (!name) return Promise.resolve(null);
-  const k = name.toLowerCase().trim();
+  const k = webKey(name, tech);
   if (!webCache.has(k)) webCache.set(k, gem([{ text:
 `Search the web for what this sells for on eBay: "${name}".
-Prefer recently SOLD eBay listings, then active listings; price guides are fine as support.
-Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active","url":""}]}
+Prefer recently SOLD eBay listings, then active listings; price guides are fine as support.${tech ? "\n" + TECH_ASK : ""}
+Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,${tech ? '"parts_low_usd":0,"parts_high_usd":0,"parts_typical_usd":0,"checks":[""],"test":"",' : ""}"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active|parts","url":""}]}
 Only include listings you actually found.` }], { search: true }).then(({ data, sources }) => data ? { ...data, sources } : null).catch((e) => { webCache.delete(k); return { error: e.message }; }));
   return webCache.get(k);
 }
 const webLine = (d) => {
   if (!d || d.error) return null;
   const t = num(d.typical_sold_usd), n = (d.listings || []).length, sold = (d.listings || []).filter((x) => x.status === "sold").length;
-  return t == null ? null : "eBay ~" + money(t) + (num(d.low_usd) != null ? " (" + range(num(d.low_usd), num(d.high_usd)) + ")" : "") + (n ? " · " + n + " found" + (sold ? ", " + sold + " sold" : "") : "");
+  const pt = partsOf(d);
+  return t == null ? null : "eBay ~" + money(t) + (pt != null ? " working · ~" + money(pt) + " broken" : num(d.low_usd) != null ? " (" + range(num(d.low_usd), num(d.high_usd)) + ")" : "") + (n ? " · " + n + " found" + (sold ? ", " + sold + " sold" : "") : "");
 };
+const partsOf = (d) => d ? num(d.parts_typical_usd) ?? (num(d.parts_low_usd) != null ? (num(d.parts_low_usd) + (num(d.parts_high_usd) ?? num(d.parts_low_usd))) / 2 : null) : null;
+const ebayParts = (q) => ebay(q, true) + "&LH_ItemCondition=7000";     // eBay: sold, "for parts or not working"
 const ebayLine = (e, what) => e && !e.error && e.count ? what + ": typical " + money(e.median) + " · " + e.count + " listed" + (e.p25 != null && e.p75 != null && e.p25 !== e.p75 ? " (" + money(e.p25) + "–" + Math.round(e.p75).toLocaleString("en-US") + ")" : "") : null;
 
 /* ================= TABLE MODE ================= */
@@ -657,7 +662,10 @@ async function scanTable(g, photo) {
 `You are an expert flea-market reseller looking at a market stall through a phone camera.
 Find every distinct object a buyer could purchase that is clearly visible (up to 30), large items included. List each object ONCE. For each: box_2d as [ymin, xmin, ymax, xmax] normalized 0-1000 drawn TIGHTLY around the whole object, short (1-3 words, brand if visible, e.g. "Tudor watch"), a fuller name guess as name, estimated eBay resale low/high in USD, the asking price if a price sticker or sign for it is readable (else null).
 Also give "value": your single best estimate of its eBay resale in USD, and for anything worth $100+ a one-line "why" (brand, model, era cues). Be realistic: most items are worth little, but do not undervalue recognizable brands (e.g. Rolex/Tudor/Omega watches, Apple laptops, designer bags).
-JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":""}]}` }],
+ELECTRONICS (graphics cards, RAM/DDR sticks, CPUs, motherboards, phones, consoles, laptops, cameras, audio gear…): many at flea markets don't work, so add "tech":true, use "value" for a WORKING one and "parts" for one sold "for parts or not working" (USD), and name the exact model if readable (e.g. "GTX 1080 Ti", "DDR4 16GB 3200").
+BEADS & JEWELRY PILES: most are plastic or glass, but look hard. Any bead, strand or piece that could be genuine amber (warm honey, cognac, cherry or opaque butterscotch/egg-yolk; translucent with bubbles or inclusions; slightly irregular hand-polished shapes), coral, turquoise, jade, pearl, silver or gold gets its OWN item with a tight box: "maybe":true, short like "Maybe amber", value = USD if genuine, "chance" 0-100, why = the visual cue. On the pile itself set "closer" to what might hide in it (2-4 words, e.g. "possible amber beads").
+Leave out tech/parts/maybe/chance/closer when they don't apply.
+JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"high":0,"value":0,"ask":null,"why":"","tech":false,"parts":null,"maybe":false,"chance":null,"closer":""}]}` }],
       { kind: "smart", hedge: 6000, quick: true, onText: (t) => { if (live()) mergeItems(scan, extractItems(t), false); } });
     if (!live()) return;
     const list = Array.isArray(data?.items) ? data.items : null;
@@ -666,14 +674,16 @@ JSON: {"category":"","items":[{"box_2d":[0,0,0,0],"short":"","name":"","low":0,"
     if (diagAuto) $("diag").hidden = true;
     const picks = tbl.items.filter((i) => i.pick).sort((a, b) => b.val - a.val);
     countLine();
-    const top = picks[0];
-    msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : tbl.items.length ? "Tap any item or tag to see it" : photo ? "No items found in this photo" : "No items found — move closer");
+    const top = picks[0], mb = tbl.items.filter((i) => i.maybe).sort((a, b) => (b.chance ?? 0) - (a.chance ?? 0))[0];
+    const lot = tbl.items.find((i) => i.closer);
+    if (!top && (mb || lot)) msg(mb ? (mb.short || "Maybe gem") + "? ~" + money(mb.val) + " if real — tap it to check" : "Tap the " + (lot.short || "pile") + " and Hunt: " + lot.closer);
+    else msg(top ? "Check: " + (top.short || top.name) + " ~" + money(top.val) + (top.why ? " — " + top.why : "") : tbl.items.length ? "Tap any item or tag to see it" : photo ? "No items found in this photo" : "No items found — move closer");
   } catch (e) { if (tbl.scanId === id) { countLine(); handleErr(e); } }
   finally { clearInterval(iv); if (tbl.scanId === id) { tbl.inflight = false; busy(false); } }
 }
 function countLine() {
-  const n = tbl.items.length, p = tbl.items.filter((i) => i.pick).length;
-  $("countLbl").textContent = n ? n + " items" + (p ? " · " + p + " to check" : "") : "";
+  const n = tbl.items.length, p = tbl.items.filter((i) => i.pick).length, m = tbl.items.filter((i) => i.maybe).length;
+  $("countLbl").textContent = n ? n + " items" + (p ? " · " + p + " to check" : "") + (m ? " · " + m + " maybe" : "") : "";
 }
 
 // Merge one scan's items into what's on screen. Called again and again while the answer streams in
@@ -706,6 +716,7 @@ function mergeItems(scan, raws, final, broken) {
       // same object as one already on screen? (overlapping box, or loosely overlapping with the same name)
       let best = null, bs = 0;
       for (const o of tbl.items) {
+        if (o.gem) continue;                                  // finds from "Hunt for amber" are kept as they are
         const s = iou(o.w, w), same = String(o.short || "").toLowerCase() === String(n.short || "").toLowerCase();
         // already matched in this answer → only a true duplicate (same name, or practically the same box)
         const score = claimed.has(o) ? ((same && s > 0.5) || s > 0.92 ? s : 0) : s > 0.3 || (same && s > 0.08) ? s + (same ? 0.3 : 0) : 0;
@@ -713,17 +724,20 @@ function mergeItems(scan, raws, final, broken) {
       }
       if (best && claimed.has(best)) { scan.map[i] = best; return; }      // a duplicate in this same answer
       it = best;
-      if (!it) { it = { seq: ++tagSeq, ringEl: el("div", { cls: "ring" }), tagEl: el("button", { cls: "tagx" }) }; it.tagEl._it = it; $("layer").append(it.ringEl, it.tagEl); tbl.items.push(it); }
+      if (!it) it = newTagItem();
       scan.map[i] = it; claimed.add(it);
     }
-    if (it.name !== n.name) { it.ebayTxt = ""; it.asked = null; }
+    if (it.name !== n.name) { it.ebayTxt = ""; it.asked = null; it.works = null; }
+    n.tech = n.tech === true || n.tech === "true"; n.maybe = n.maybe === true || n.maybe === "true";
+    n.parts = n.tech ? num(n.parts) : null; n.chance = num(n.chance);
+    if (n.maybe && !/^maybe/i.test(n.short || "")) n.short = "Maybe " + (n.short || "gem");
     Object.assign(it, n, { w, img: scan.img, scan: scan.id });
     setTag(it, scan);
   });
   if (final && !broken && claimed.size) {
     // old tags inside this view that the new scan didn't find again → gone; ones outside the view stay
     tbl.items = tbl.items.filter((o) => {
-      if (claimed.has(o)) return true;
+      if (claimed.has(o) || (o.gem && tbl.items.length <= 60)) return true;
       const cx = (o.w[0] + o.w[2]) / 2 + scan.cam.x, cy = (o.w[1] + o.w[3]) / 2 + scan.cam.y;
       const inView = cx > scan.vw * 0.04 && cx < scan.vw * 0.96 && cy > scan.vh * 0.04 && cy < scan.vh * 0.96;
       if (inView || tbl.items.length > 60) { o.ringEl.remove(); o.tagEl.remove(); if (o === selIt) selIt = null; return false; }
@@ -734,16 +748,32 @@ function mergeItems(scan, raws, final, broken) {
   placeTags(); countLine();
   diag.items = tbl.items.length + (final ? " items" : " so far");
 }
+function newTagItem() {
+  const it = { seq: ++tagSeq, ringEl: el("div", { cls: "ring" }), tagEl: el("button", { cls: "tagx" }) };
+  it.tagEl._it = it; $("layer").append(it.ringEl, it.tagEl); tbl.items.push(it);
+  return it;
+}
+const techSplit = (it) => it.tech && it.parts != null;
+// the value that counts: for electronics you've marked broken, the for-parts price
+const effVal = (it) => techSplit(it) && it.works === "no" ? it.parts : it.val;
 function tagText(it) {
   const price = it.val != null ? money(it.val) : range(num(it.low), num(it.high));
   it.price = price;
-  return (it.pick ? "CHECK THIS · " + price : price + (num(it.ask) != null ? " (ask $" + num(it.ask) + ")" : "")) + (it.ebayTxt || "");
+  const ask = num(it.ask) != null ? " (ask $" + num(it.ask) + ")" : "";
+  let t;
+  if (it.maybe) t = String(it.short || "Maybe gem").toUpperCase() + " · " + price + " if real";
+  else if (techSplit(it)) t = it.works === "no" ? (it.pick ? "CHECK THIS · " : "") + "BROKEN · " + money(it.parts) + ask
+    : (it.pick ? "CHECK THIS · " : "") + price + (it.works === "yes" ? " ✓ works" : " · parts " + money(it.parts)) + ask;
+  else t = it.pick ? "CHECK THIS · " + price : price + ask;
+  return t + (it.closer && !it.maybe ? " · 🔍" : "") + (it.ebayTxt || "");
 }
 function setTag(it, scan) {
+  const ev = effVal(it);
+  it.pick = !it.maybe && ev != null && ev >= store.get("gold", 500);
   const t = tagText(it);
   if (it.tagEl.textContent !== t) { it.tagEl.textContent = t; it._w = 0; }
-  it.tagEl.className = "tagx" + (it.pick ? " pick" : "");
-  it.ringEl.className = "ring" + (it.pick ? " pick" : "") + (it === selIt ? " sel" : "");
+  it.tagEl.className = "tagx" + (it.pick ? " pick" : "") + (it.maybe ? " maybe" : "");
+  it.ringEl.className = "ring" + (it.pick ? " pick" : "") + (it.maybe ? " maybe" : "") + (it === selIt ? " sel" : "");
   it.tagEl.setAttribute("aria-label", "Open " + (it.name || "item") + ", about " + it.price);
   it.tagEl.title = it.name || "";
   // gold finds: check real eBay prices (own eBay server, else a Google search) — max 3 new checks per scan, cached by name
@@ -752,7 +782,7 @@ function setTag(it, scan) {
   it.asked = q; if (scan) scan.checks++;
   const done = (txt) => { if (it.asked === q && txt && it.tagEl.isConnected) { it.ebayTxt = txt; setTag(it); placeTags(); } };
   if (ebayOn()) ebaySearch(q).then((e) => done(e && !e.error && e.count ? " · eBay " + money(e.median) : ""));
-  else webPrice(q).then((d) => { const t = num(d?.typical_sold_usd); done(t != null ? " · eBay ~" + money(t) : ""); });
+  else webPrice(q, it.tech).then((d) => { const t = num(d?.typical_sold_usd); done(t != null ? " · eBay ~" + money(t) : ""); });
 }
 function placeTags() {
   if (!tbl.vw || !tbl.items.length || $("layer").hidden) return;
@@ -816,34 +846,61 @@ scr.addEventListener("pointerdown", (e) => {
     if (!it) { if (!$("tagSheet").hidden) closeSheet(); return; }    // tap on empty space closes the card
   }
   e.preventDefault();
+  sheetAt = Date.now(); sheetXY = [e.clientX, e.clientY];
   selIt = it;
   for (const i of tbl.items) i.ringEl.classList.toggle("sel", i === it);
   openTagSheet(it, it.price || money(it.val));
 });
+// The card opens under your finger on touch-down; the phone's "click" that follows must not press a card button.
+let sheetAt = 0, sheetXY = [0, 0];
+$("tagSheet").addEventListener("click", (e) => {
+  const ghost = Date.now() - sheetAt < 450 && Math.hypot(e.clientX - sheetXY[0], e.clientY - sheetXY[1]) < 30;
+  if (ghost && e.target.closest("button,a")) { e.preventDefault(); e.stopPropagation(); }
+}, true);
 function closeSheet() { $("tagSheet").hidden = true; sheetHint = null; selIt = null; for (const i of tbl.items) i.ringEl.classList.remove("sel"); }
 
 /* ---- tap a tag → sheet: Inspect (real or fake) or Price & condition ---- */
 let sheetHint = null;
+let sheetIt = null;
+function sheetVal(it) {
+  const ask = num(it.ask) != null ? " · asking " + money(num(it.ask)) : "";
+  if (it.maybe) return "If real ~" + money(it.val) + (it.chance != null ? " · " + Math.round(it.chance) + "% chance it's real" : "") + ask;
+  if (techSplit(it)) return (it.works === "no" ? "Broken ~" + money(it.parts) + " · working ~" + money(it.val) : "Working ~" + money(it.val) + " · broken ~" + money(it.parts)) + ask;
+  return "Worth ~" + (it.price || money(it.val)) + ask;
+}
+const huntable = (it) => !it.gem && (it.maybe || !!it.closer || /bead|jewel|necklace|bracelet|bangle|brooch|pendant|rosary|button|stone|amber|coral|pearl|turquoise|jade|trinket|charm|earring|cufflink|coins?\b/i.test((it.name || "") + " " + (it.short || "")));
+function paintSeg(seg, w) { for (const b of seg.querySelectorAll("button")) b.classList.toggle("on", b.dataset.w === (w || "?")); }
 async function openTagSheet(it, price) {
   navigator.vibrate?.(15);
-  const hint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop: null };
-  sheetHint = hint;
+  const hint = { name: it.name || it.short, ask: num(it.ask), low: num(it.low), high: num(it.high), val: it.val, crop: null,
+    tech: !!it.tech, parts: it.parts ?? null, works: it.works || null, maybe: !!it.maybe };
+  sheetHint = hint; sheetIt = it;
   $("tsImg").hidden = true;
   hint.cropP = cropBox(it.img, it.box_2d).catch(() => null).then((c) => { hint.crop = c; if (sheetHint === hint && c) { $("tsImg").src = c; $("tsImg").hidden = false; } return c; });
   $("tsName").textContent = it.name || it.short || "Item";
-  $("tsVal").textContent = "Worth ~" + price + (num(it.ask) != null ? " · asking " + money(num(it.ask)) : "");
-  $("tsWhy").textContent = it.why || "";
+  $("tsVal").textContent = sheetVal(it);
+  $("tsWhy").textContent = (it.why || "") + (it.test ? (it.why ? " · " : "") + "Test: " + it.test : "") + (it.closer && !it.maybe ? (it.why || it.test ? " · " : "") + "Might hide: " + it.closer : "");
+  $("tsTests").hidden = true; $("tsEbay2").hidden = true;
+  $("tsWorks").hidden = !it.tech; paintSeg($("tsWorks"), it.works);
+  $("tsHuntBox").hidden = !huntable(it); $("tsHuntView").hidden = true; $("tsGems").textContent = ""; $("tsHuntNote").textContent = "";
+  $("tsHunt").disabled = false; $("tsHunt").firstChild.textContent = it.closer ? "🔍 Hunt: " + it.closer : "🔍 Hunt for amber & gems";
+  $("tsAuth").firstChild.textContent = it.maybe ? "Is it real?" : "Inspect";
   $("tagSheet").classList.toggle("pick", !!it.pick);
-  $("tagSheet").hidden = false;
+  $("tagSheet").classList.toggle("maybe", !!it.maybe);
+  $("tagSheet").hidden = false; $("tagSheet").scrollTop = 0;
   const E = $("tsEbay"), q0 = it.name || it.short;
   E.hidden = false; E.href = ebay(q0, true);                 // tap → eBay's own SOLD listings for this item
-  if (!ebayOn()) {
+  if (it.tech) { const E2 = $("tsEbay2"); E2.hidden = false; E2.href = ebayParts(q0); E2.textContent = "Broken ones sold on eBay ↗"; }
+  if (!ebayOn() || it.tech) {
     const mine = sheetHint;
     E.textContent = "Checking eBay prices… · tap for sold listings ↗";
-    const d = await webPrice(q0);
+    const d = await webPrice(q0, it.tech);
     if (d && !d.error) mine.price = d;            // kept even if the card closed meanwhile: Details reuses it
     if (sheetHint !== mine) return;
     E.textContent = (webLine(d) || (d?.error ? "Couldn't check eBay now" : "No eBay prices found")) + " · see sold ↗";
+    const checks = [...(d?.checks || []), d?.test ? "Best test: " + d.test : ""].filter(Boolean);
+    if (it.tech && checks.length) { $("tsTests").textContent = "Check before paying: " + checks.join(" · "); $("tsTests").hidden = false; }
+    if (it.tech && partsOf(d) != null && it.parts == null) { it.parts = partsOf(d); mine.parts = it.parts; setTag(it); placeTags(); $("tsVal").textContent = sheetVal(it); }
     return;
   }
   {
@@ -865,6 +922,90 @@ async function leaveTable(m) {
 $("tsAuth").onclick = () => leaveTable("auth");
 $("tsItem").onclick = () => leaveTable("item");
 $("tsClose").onclick = closeSheet;
+$("tsHunt").onclick = () => { if (sheetIt) huntGems(sheetIt); };
+
+/* ---- "Does it work?" — on the card, the item card and the details page ---- */
+document.addEventListener("click", (e) => {
+  const b = e.target.closest?.(".worksSeg button"); if (!b) return;
+  e.preventDefault(); e.stopPropagation();          // don't also open the details page behind it
+  const w = b.dataset.w === "?" ? null : b.dataset.w, seg = b.parentElement;
+  navigator.vibrate?.(10);
+  if (seg.dataset.for === "sheet") {
+    const it = sheetIt; if (!it) return;
+    it.works = w; if (sheetHint) sheetHint.works = w;
+    paintSeg(seg, w); setTag(it); placeTags(); countLine(); $("tsVal").textContent = sheetVal(it);
+  } else if (item) {
+    item.works = w; for (const id of ["iWorks", "dWorks"]) paintSeg($(id), w);
+    renderItem(); calc();
+  }
+}, true);
+
+/* ---- Hunt for amber & gems: zoom into a bead / jewelry pile at full camera resolution ---- */
+async function huntGems(it) {
+  if (it.hunting) return;
+  const mine = sheetHint, B = $("tsHunt"), note = $("tsHuntNote");
+  const [x1, y1, x2, y2] = it.w, px = (x2 - x1) * 0.12, py = (y2 - y1) * 0.12;
+  let img, base, cam = { x: 0, y: 0 };
+  const clampB = (a, b, c, d, W, H) => { a = Math.max(0, a); b = Math.max(0, b); c = Math.min(W, c); d = Math.min(H, d); return [a, b, c - a, d - b]; };
+  try {
+    if (tbl.still) {
+      base = clampB(x1 - px, y1 - py, x2 + px, y2 + py, tbl.vw, tbl.vh);
+      const im = new Image(); im.src = tbl.still.img; await im.decode();
+      const c = document.createElement("canvas"); c.width = Math.round(base[2]); c.height = Math.round(base[3]);
+      c.getContext("2d").drawImage(im, base[0], base[1], base[2], base[3], 0, 0, c.width, c.height);
+      img = c.toDataURL("image/jpeg", 0.9);
+    } else {
+      if (!video.videoWidth) throw new Error("Camera isn't on.");
+      cam = { ...tbl.cam };
+      base = clampB(x1 + cam.x - px, y1 + cam.y - py, x2 + cam.x + px, y2 + cam.y + py, video.videoWidth, video.videoHeight);
+      img = frameJpeg(1600, base);
+    }
+    if (base[2] < 24 || base[3] < 24) throw new Error("That pile is out of view. Point the camera at it and try again.");
+  } catch (e) { note.textContent = e.message; return; }
+  it.hunting = true; B.disabled = true;
+  const t0 = Date.now(), lab = B.firstChild, old = lab.textContent;
+  const iv = setInterval(() => { lab.textContent = "Looking closely… " + Math.round((Date.now() - t0) / 1000) + "s"; }, 500);
+  note.textContent = "Hold the camera still on the pile.";
+  try {
+    const { data } = await gem([{ img }, { text:
+`Close-up from a flea-market stall: ${it.name || it.short || "a pile of beads / jewelry"}. Most beads in piles like this are plastic or glass.
+Find every individual bead, strand, cabochon or piece in THIS photo that could be genuinely valuable: amber (Baltic amber: warm honey, cognac, cherry-red or opaque butterscotch / egg-yolk; translucent with natural bubbles or inclusions; slightly irregular hand-polished shapes; older pieces matte or crazed), coral, turquoise, jade, natural pearl, carnelian, garnet, lapis, silver or gold (hallmarks, tarnish), antique glass trade beads.
+Skip what is clearly plastic: perfectly uniform, too bright or glossy, molded seams, many identical copies.
+For each candidate: box_2d [ymin,xmin,ymax,xmax] 0-1000 tight on THIS photo, kind (amber|coral|turquoise|jade|pearl|silver|gold|gemstone|trade bead), short (2-4 words), chance 0-100 that it's genuine, value_if_real in USD for that piece or strand on eBay, cue (what you see, 4-10 words), test (one quick test at the stall that doesn't damage it).
+Best candidates first, up to 12. If nothing looks promising, return no finds and say why in note.
+JSON: {"note":"","finds":[{"box_2d":[0,0,0,0],"kind":"","short":"","chance":0,"value_if_real":0,"cue":"","test":""}]}` }], { kind: "smart" });
+    const finds = (data?.finds || []).map((f) => ({ ...f, box: cleanBox(f.box_2d) })).filter((f) => f.box).slice(0, 12);
+    // replace earlier finds from this pile with the new ones, as live tags
+    for (const k of it.gemKids || []) { k.ringEl.remove(); k.tagEl.remove(); }
+    tbl.items = tbl.items.filter((k) => !(it.gemKids || []).includes(k));
+    it.gemKids = finds.map((f) => {
+      const g = newTagItem(), kind = String(f.kind || "gem").toLowerCase();
+      const vx = (v) => base[0] + v / 1000 * base[2] - cam.x, vy = (v) => base[1] + v / 1000 * base[3] - cam.y;
+      Object.assign(g, { gem: true, maybe: true, short: "Maybe " + kind, name: (f.short || "Possible " + kind) + (/(amber|coral|turquoise|jade|pearl)/i.test(f.short || "") ? "" : " (" + kind + ")"),
+        val: num(f.value_if_real), chance: num(f.chance), why: f.cue || "", test: f.test || "", img, box_2d: f.box,
+        w: [vx(f.box[1]), vy(f.box[0]), vx(f.box[3]), vy(f.box[2])] });
+      setTag(g);
+      return g;
+    });
+    placeTags(); countLine();
+    if (sheetHint !== mine) return;
+    // show the close-up with numbered finds inside the card
+    const V = $("tsHuntView"); V.querySelectorAll(".hb").forEach((x) => x.remove());
+    $("tsHuntImg").src = img; V.hidden = !finds.length;
+    const L = $("tsGems"); L.textContent = "";
+    it.gemKids.forEach((g, i) => {
+      const b = g.box_2d, mk = el("button", { cls: "hb", "aria-label": "Find " + (i + 1) + ": " + g.name }, [el("i", { text: String(i + 1) })]);
+      Object.assign(mk.style, { left: b[1] / 10 + "%", top: b[0] / 10 + "%", width: (b[3] - b[1]) / 10 + "%", height: (b[2] - b[0]) / 10 + "%" });
+      const li = el("li", {}, [el("button", { cls: "gemRow" }, [el("b", { text: (i + 1) + ". " + g.name }), el("span", { text: (g.chance != null ? Math.round(g.chance) + "% · " : "") + money(g.val) + " if real" }), el("small", { text: [g.why, g.test && "Test: " + g.test].filter(Boolean).join(" · ") })])]);
+      const open = () => { selIt = g; for (const x of tbl.items) x.ringEl.classList.toggle("sel", x === g); openTagSheet(g, money(g.val)); };
+      mk.onclick = open; li.firstChild.onclick = open;
+      V.append(mk); L.append(li);
+    });
+    note.textContent = finds.length ? finds.length + " possible find" + (finds.length > 1 ? "s" : "") + " (orange tags). Tap one, then \"Is it real?\" to check it." : (data?.note || "Nothing here looks like amber or gems. Mostly plastic or glass.");
+    navigator.vibrate?.(finds.length ? [20, 40, 20] : 15);
+  } catch (e) { if (sheetHint === mine) note.textContent = e.message; }
+  finally { clearInterval(iv); it.hunting = false; if (sheetHint === mine) { B.disabled = false; lab.textContent = old; } }
+}
 
 /* ---- uploaded photo: same tags on a still picture ---- */
 function stillToScreen(x, y) {
@@ -909,7 +1050,9 @@ async function cropBox(dataUrl, box) {
 /* ================= ITEM MODE ================= */
 let item = null;
 function startItem(hint) {
-  item = { id: Date.now(), frames: [], keys: [], info: null, steps: [], orig: null, cond: null, finds: [], flags: [], price: null, sources: [], inflight: false, lastCap: 0, hint, ebay: hint?.ebay || null };
+  item = { id: Date.now(), frames: [], keys: [], info: null, steps: [], orig: null, cond: null, finds: [], flags: [], price: null, sources: [], inflight: false, lastCap: 0, hint, ebay: hint?.ebay || null,
+    tech: !!hint?.tech, works: hint?.works || null };
+  $("iWorks").hidden = !item.tech; paintSeg($("iWorks"), item.works);
   $("iName").textContent = hint?.name ? hint.name + "?" : "Hold the item up"; $("iOrigin").textContent = "";
   for (const i of ["cOrig", "cCond", "cRes"]) $(i).textContent = "—";
   $("cAsk").textContent = hint?.ask != null ? money(hint.ask) : "—";
@@ -922,7 +1065,7 @@ function startItem(hint) {
     const g = grayFull(); if (g) item.keys.push(g);
     item.inflight = true; busy(true); item.lastCap = Date.now();
     const useP = (d) => { item.price = d; item.sources = d.sources || []; item.pricedFor = hint.name; };
-    const pending = hint.name && webCache.get(hint.name.toLowerCase().trim());
+    const pending = hint.name && webCache.get(webKey(hint.name, hint.tech));
     if (hint.price && !hint.price.error) useP(hint.price);
     else if (pending) {                          // the card's price check is still on its way: wait for it, don't ask twice
       const id = item.id; item.pricedFor = hint.name;
@@ -973,11 +1116,13 @@ async function identify(img) {
 Identify the item held up in this photo as precisely as possible (brand, model, line, country, era). Read visible text, logos, marks.
 Plan an inspection: the 2-4 most useful extra views to judge if it's ORIGINAL (not fake, reproduction, redial or replaced parts) and its CONDITION — e.g. for a watch: case back, dial & logo close-up, crown & pushers, bracelet & clasp. Short labels.
 Give initial scores from this view only (null if you can't judge yet).
-JSON: {"name":"","origin":"country · era","description":"2 sentences","ebay_query":"3-7 words","asking_seen":null,"steps":[{"label":"Case back","checks":"what it verifies"}],"original_pct":null,"condition_pct":null,"findings":[{"part":"Dial","status":"ok|warn|bad","note":"2-4 words"}],"red_flags":[]}` }], { hedge: 8000 });
+If it's electronics (graphics card, RAM, CPU, phone, console, laptop, camera, audio…), set tech true and give test_tips: 2-3 quick ways to tell at the stall whether it works (bent/burnt pins, bulging capacitors, burn smell, damage, power-on test if the seller has power).
+JSON: {"name":"","origin":"country · era","description":"2 sentences","ebay_query":"3-7 words","tech":false,"test_tips":[""],"asking_seen":null,"steps":[{"label":"Case back","checks":"what it verifies"}],"original_pct":null,"condition_pct":null,"findings":[{"part":"Dial","status":"ok|warn|bad","note":"2-4 words"}],"red_flags":[]}` }], { hedge: 8000 });
   if (!data?.name) throw new Error("Couldn't identify — try a closer, brighter view.");
   stop();
   item.frames.push({ img, label: "Front" });
   item.info = data; item.steps = (data.steps || []).slice(0, 4).map((s) => ({ ...s, done: false }));
+  if ((data.tech === true || data.tech === "true") && !item.tech) { item.tech = true; $("iWorks").hidden = false; paintSeg($("iWorks"), item.works); if (item.price && partsOf(item.price) == null) getPrice(); }
   item.orig = num(data.original_pct); item.cond = num(data.condition_pct); item.finds = data.findings || []; item.flags = data.red_flags || [];
   if (data.asking_seen != null && !$("ask").value) $("ask").value = num(data.asking_seen) ?? "";
   renderItem();
@@ -1014,8 +1159,8 @@ async function getPrice(name = item.info.name, origin = item.info.origin || "", 
   try {
     const { data, sources } = await gem([{ text:
 `Search the web for what this sells for on eBay: "${name}" (${origin}). Search hint: ${q}.
-Prefer recently SOLD eBay listings, then active listings; price guides are fine as support. Note how condition and originality move price.
-Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active","url":""}]}
+Prefer recently SOLD eBay listings, then active listings; price guides are fine as support. Note how condition and originality move price.${item.tech ? "\n" + TECH_ASK : ""}
+Reply with ONLY a JSON object: {"low_usd":0,"high_usd":0,"typical_sold_usd":0,${item.tech ? '"parts_low_usd":0,"parts_high_usd":0,"parts_typical_usd":0,"checks":[""],"test":"",' : ""}"demand":"high|medium|low","summary":"2 sentences","listings":[{"title":"","price_usd":0,"status":"sold|active|parts","url":""}]}
 Only include listings you actually found.` }], { search: true });
     if (!item || item.id !== id || !data || item.pricedFor !== name) return;
     item.price = data; item.sources = sources || [];
@@ -1029,8 +1174,12 @@ function renderItem() {
   $("iName").textContent = item.info.name; $("iOrigin").textContent = item.info.origin || "";
   $("cOrig").textContent = item.orig != null ? Math.round(item.orig) + "%" : "—"; $("cOrig").style.color = pctColor(item.orig);
   $("cCond").textContent = item.cond != null ? Math.round(item.cond) + "%" : "—"; $("cCond").style.color = pctColor(item.cond);
-  const p = item.price;
-  if (p) $("cRes").textContent = range(num(p.low_usd), num(p.high_usd));
+  const p = item.price, pv = itemParts();
+  if (item.tech && pv != null && item.works !== "yes") {
+    const w = p ? num(p.typical_sold_usd) ?? num(p.low_usd) : item.hint?.val;
+    $("cRes").textContent = item.works === "no" ? (p && num(p.parts_low_usd) != null ? range(num(p.parts_low_usd), num(p.parts_high_usd)) : money(pv)) : money(w) + " / " + money(pv);
+  }
+  else if (p) $("cRes").textContent = range(num(p.low_usd), num(p.high_usd));
   else if (item.ebay?.count) $("cRes").textContent = range(item.ebay.p25, item.ebay.p75);
   $("countLbl").textContent = item.orig != null ? Math.round(item.orig) + "% original" : "1 match";
   // findings as chips around the reticle
@@ -1050,27 +1199,53 @@ function renderItem() {
 
 /* ================= deal ================= */
 function setVerdict(t, c) { const v = $("verdict"); v.className = "verdict" + (c ? " " + c : ""); v.textContent = t || "…"; }
+const itemParts = () => item?.tech ? partsOf(item.price) ?? item.hint?.parts ?? null : null;
+function verdictFor(profit, roi) { return profit >= 15 && roi >= 100 ? ["BUY", "buy"] : profit >= 5 && roi >= 40 ? ["HAGGLE", "maybe"] : ["PASS", "pass"]; }
+const vColor = (cls) => cls === "buy" ? "var(--mint)" : cls === "maybe" ? "var(--yel)" : "var(--red)";
 function calc() {
   if (!item) return;
   const ask = num($("ask").value), ship = num($("ship").value) || 0, fee = (num($("fee").value) ?? 13.6) / 100;
   $("cAsk").textContent = ask != null ? money(ask) : "—";
   // sold estimate first; otherwise ~85% of what it's listed for on eBay now (listings ask more than they sell for)
-  const p = item.price, sale = p ? (num(p.typical_sold_usd) ?? num(p.low_usd)) : item.ebay?.median != null ? item.ebay.median * 0.85 : null;
-  if (sale == null) { setVerdict("…"); $("deal").hidden = true; $("dealNote").textContent = "Waiting for prices…"; return; }
-  const adj = sale * Math.min(1, (item.cond ?? 80) / 80) * ((item.orig ?? 90) < 60 ? 0.5 : 1);
-  const net = adj - (adj + ship) * fee - 0.4 - ship;
+  const p = item.price;
+  const work = p ? (num(p.typical_sold_usd) ?? num(p.low_usd)) : item.ebay?.median != null ? item.ebay.median * 0.85 : item.tech ? item.hint?.val ?? null : null;
+  const parts = itemParts(), split = item.tech && parts != null;
   const d = $("deal");
+  if (work == null && !split) { setVerdict("…"); d.hidden = true; $("dealNote").textContent = "Waiting for prices…"; return; }
+  // condition/originality only matter for a working item; a broken one sells at the for-parts price
+  const deal = (sale, cond) => { const adj = sale * (cond ? Math.min(1, (item.cond ?? 80) / 80) : 1) * ((item.orig ?? 90) < 60 ? 0.5 : 1); return { adj, net: adj - (adj + ship) * fee - 0.4 - ship }; };
+  const W = work != null ? deal(work, true) : null, Bk = split ? deal(parts, false) : null;
+  const unknown = split && !item.works && W;
+  const cur = split && (item.works === "no" || !W) ? Bk : W;
+  const pm = (x) => (x < 0 ? "-" : "") + money(Math.abs(x));
   if (ask == null) {
-    setVerdict("ASK?"); d.hidden = mode !== "item"; d.textContent = "Worth ~" + money(adj) + " · pay under " + money(net / 2);
-    $("dealNote").textContent = "Enter the asking price. You'd net about " + money(net) + " after fees.";
+    setVerdict("ASK?"); d.hidden = mode !== "item"; d.style.color = d.style.borderColor = "";
+    if (unknown) {
+      d.textContent = "Works ~" + money(W.adj) + " · broken ~" + money(Bk.adj);
+      $("dealNote").textContent = "Enter the asking price. If it works you'd net about " + money(W.net) + "; if it's broken about " + money(Bk.net) + ". Unless you can test it, pay under " + money(Bk.net / 2) + ".";
+    } else {
+      d.textContent = (split && item.works === "no" ? "Broken: worth ~" : "Worth ~") + money(cur.adj) + " · pay under " + money(cur.net / 2);
+      $("dealNote").textContent = "Enter the asking price. You'd net about " + money(cur.net) + " after fees.";
+    }
     return;
   }
-  const profit = net - ask, roi = ask > 0 ? profit / ask * 100 : Infinity;
-  const [lab, cls] = profit >= 15 && roi >= 100 ? ["BUY", "buy"] : profit >= 5 && roi >= 40 ? ["HAGGLE", "maybe"] : ["PASS", "pass"];
+  const judge = (x) => { const profit = x.net - ask, roi = ask > 0 ? profit / ask * 100 : Infinity; return { profit, roi, v: verdictFor(profit, roi) }; };
+  if (unknown) {
+    const w = judge(W), b = judge(Bk), same = w.v[0] === b.v[0];
+    const [lab, cls] = same ? w.v : ["TEST IT", "maybe"];
+    setVerdict(lab, cls);
+    d.hidden = mode !== "item"; d.textContent = "Pay " + money(ask) + " · works ~" + money(W.adj) + " / broken ~" + money(Bk.adj);
+    d.style.color = d.style.borderColor = vColor(cls);
+    const tips = [...(item.info?.test_tips || []), ...(item.price?.checks || [])].filter(Boolean).slice(0, 3);
+    $("dealNote").textContent = "If it works: profit ≈ " + pm(w.profit) + " (" + w.v[0] + "). If it's broken: ≈ " + pm(b.profit) + " (" + b.v[0] + ")."
+      + (same ? "" : " Ask to test it, then tap Works or Broken.") + (tips.length ? " Check: " + tips.join(" · ") + "." : "");
+    return;
+  }
+  const { profit, roi, v: [lab, cls] } = judge(cur);
   setVerdict(lab, cls);
-  d.hidden = mode !== "item"; d.textContent = "Pay " + money(ask) + " · worth ~" + money(adj);
-  d.style.color = d.style.borderColor = cls === "buy" ? "var(--mint)" : cls === "maybe" ? "var(--yel)" : "var(--red)";
-  $("dealNote").textContent = "Profit after fees ≈ " + (profit < 0 ? "-" : "") + money(Math.abs(profit)) + (isFinite(roi) ? " (" + Math.round(roi) + "% return)" : "") + ". Resale adjusted for condition and originality.";
+  d.hidden = mode !== "item"; d.textContent = "Pay " + money(ask) + " · " + (split && item.works === "no" ? "broken, worth ~" : "worth ~") + money(cur.adj);
+  d.style.color = d.style.borderColor = vColor(cls);
+  $("dealNote").textContent = "Profit after fees ≈ " + pm(profit) + (isFinite(roi) ? " (" + Math.round(roi) + "% return)" : "") + "." + (split ? (item.works === "no" ? " Priced as broken / for parts." : " Priced as working.") : " Resale adjusted for condition and originality.");
 }
 for (const i of ["ask", "ship", "fee"]) $(i).addEventListener("input", calc);
 
@@ -1080,7 +1255,7 @@ $("backBtn").onclick = () => { show("scanner"); calc(); };
 $("dAuth").onclick = () => { pendingHint = hintFromItem(); show("scanner"); setMode("auth"); };
 function hintFromItem() {
   if (!item?.info) return item?.hint || null;
-  return { name: item.info.name, ask: num($("ask").value), low: num(item.price?.low_usd), high: num(item.price?.high_usd), crop: item.frames[0]?.img || item.hint?.crop };
+  return { name: item.info.name, ask: num($("ask").value), low: num(item.price?.low_usd), high: num(item.price?.high_usd), crop: item.frames[0]?.img || item.hint?.crop, tech: item.tech, works: item.works, parts: itemParts() };
 }
 function fillDetails() {
   $("dDesc").textContent = item.info.description || "";
@@ -1088,7 +1263,11 @@ function fillDetails() {
   item.finds.forEach((f) => F.append(el("li", { text: (f.part || "") + ": " + (f.note || f.status) })));
   item.steps.filter((s) => s.done && s.result).forEach((s) => F.append(el("li", { text: s.label + " — " + s.result })));
   const R = $("dFlags"); R.textContent = ""; (item.flags || []).forEach((f) => R.append(el("li", { text: f })));
-  const p = item.price; $("pSum").textContent = p ? (p.summary || "") + (p.demand ? " Demand: " + p.demand + "." : "") : "Still looking up prices…";
+  const p = item.price, pv = itemParts();
+  $("pSum").textContent = p ? (p.summary || "") + (p.demand ? " Demand: " + p.demand + "." : "") + (pv != null ? " Broken / for parts: " + (num(p.parts_low_usd) != null ? range(num(p.parts_low_usd), num(p.parts_high_usd)) : "~" + money(pv)) + "." : "") : "Still looking up prices…";
+  $("dWorks").hidden = !item.tech; paintSeg($("dWorks"), item.works);
+  const tips = [...(item.info.test_tips || []), ...(p?.checks || []), p?.test ? "Best test: " + p.test : ""].filter(Boolean);
+  const T = $("dTests"); T.textContent = ""; tips.forEach((t) => T.append(el("li", { text: t }))); $("testBox").hidden = !(item.tech && tips.length);
   const L = $("pList"); L.textContent = "";
   (p?.listings || []).forEach((x) => { const u = https(x.url); const a = el(u ? "a" : "div", u ? { href: u, target: "_blank", rel: "noopener" } : {}); a.className = "li";
     a.append(el("span", { text: x.title || "Listing" }), el("span", { cls: "p", text: money(num(x.price_usd)) }), el("small", { text: x.status === "sold" ? "Sold" : x.status === "active" ? "Listed now" : "" })); L.append(a); });
@@ -1101,6 +1280,7 @@ function fillDetails() {
   }
   const q = item.info.ebay_query || item.info.name, K = $("pLinks"); K.textContent = "";
   K.append(el("a", { href: ebay(q, true), target: "_blank", rel: "noopener", cls: "o", text: "Sold on eBay" }), el("a", { href: ebay(q, false), target: "_blank", rel: "noopener", text: "Live listings" }));
+  if (item.tech) K.append(el("a", { href: ebayParts(q), target: "_blank", rel: "noopener", text: "Sold broken / for parts" }));
   const S = $("srcs"); S.textContent = ""; $("srcBox").hidden = !item.sources.length;
   item.sources.slice(0, 8).forEach((s) => { const u = https(s.uri); if (u) S.append(el("a", { cls: "li", href: u, target: "_blank", rel: "noopener" }, [el("span", { text: s.title || u })])); });
   calc();
@@ -1169,7 +1349,8 @@ async function makePlan(img, live) {
 `You are a professional authenticator (watches, bags, jewelry, sneakers, clothing, electronics, collectibles, coins, art) at a flea market.${h.name ? " The buyer thinks this may be: " + h.name + "." : ""}
 Identify the item as precisely as you can (brand, model/line, era). Then write the checklist an expert uses to tell a GENUINE one from a replica, fake, reproduction or frankenstein (mixed or aftermarket parts) for THIS specific item: 4-8 checkpoints the buyer can show a phone camera by turning the item, most decisive first.
 For each checkpoint: id (short snake_case), label (2-4 words), look (concretely what a genuine one shows: fonts, spacing, alignment, engraving depth, serial/reference location, materials, finishing, stitching, hallmarks), how ("photo", or "motion" only for something judged while moving, e.g. a watch seconds hand: smooth sweep vs one tick per second), key (true for the 2-3 most decisive).
-Also: the most common fakes of this item and their tell-tale signs; 0-3 yes/no questions about what a camera cannot capture (weight, feel, sound, smell, magnet), worded so that "yes" is what a genuine one gives; realistic eBay resale in USD if genuine and if replica.
+Also: the most common fakes of this item and their tell-tale signs; 0-4 yes/no questions about what a camera cannot capture (weight, feel, sound, smell, magnet), worded so that "yes" is what a genuine one gives; realistic eBay resale in USD if genuine and if replica.
+For AMBER (the commonest fakes are plastic, resin, glass, copal and pressed amber): checkpoints for colour and translucency, natural inclusions vs perfectly round bubbles or too-perfect "insects", flow lines, surface crazing and wear, drill holes, uniformity of the strand. Questions should be simple stall tests that don't damage it: Does it feel warm and very light, not cold or heavy? Does it float in a glass of very salty water? After rubbing it fast on cloth, does it pick up bits of paper or hair? Does it glow bluish-white under a UV light (phone UV / keyring UV torch)? For coral, turquoise, jade, pearls and silver use the matching tests (e.g. pearls feel gritty on the teeth, silver is not magnetic and has a hallmark).
 JSON: {"name":"","origin":"brand · country · era","checkpoints":[{"id":"","label":"","look":"","how":"photo","key":false}],"common_fakes":[""],"questions":[{"id":"","q":""}],"value_if_genuine":0,"value_if_replica":0}` }], { kind: "smart" });
     if (auth !== a) return;
     if (!data?.name || !data.checkpoints?.length) throw Object.assign(new Error("Couldn't tell what this is. Hold it closer, in good light."), { code: "api" });
@@ -1180,7 +1361,7 @@ JSON: {"name":"","origin":"brand · country · era","checkpoints":[{"id":"","lab
       let id = String(c.id || "c" + i).replace(/\W+/g, "_"); if (ids.has(id)) id += "_" + i; ids.add(id);
       return { id, label: c.label || "Detail", look: c.look || "", how: c.how === "motion" ? "motion" : "photo", key: !!c.key };
     });
-    a.questions = (data.questions || []).filter((q) => q?.q).slice(0, 3).map((q, i) => ({ id: "q" + i, q: q.q }));
+    a.questions = (data.questions || []).filter((q) => q?.q).slice(0, 4).map((q, i) => ({ id: "q" + i, q: q.q }));
     navigator.vibrate?.([20, 40, 20]);
     if (live) { const f = { img, shows: [], t: Date.now() }; a.frames.push(f); a.pending.push(f); classify(); }
     renderAuth();
